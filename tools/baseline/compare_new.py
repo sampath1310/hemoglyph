@@ -35,7 +35,7 @@ folder = tempfile.mkdtemp(prefix="hemoglyph-new-"); paths = []
 for i in range(count): p = os.path.join(folder, f"{i:04}.png"); cv2.imwrite(p, noisy(rendered() if i % 2 == 0 else changed())); paths.append(p)
 t = time.perf_counter(); mine = []
 # Windows limits the length of a command, so 100 images at a time.
-for i in range(0, count, 100): mine += json.loads(subprocess.run([os.path.join(ROOT, "hemoglyph.exe"), "read", "--json", *paths[i:i + 100]], capture_output=True, check=True).stdout.decode("utf-8"))["images"]
+for i in range(0, count, 100): mine += json.loads(subprocess.run([os.path.join(ROOT, "hemoglyph.exe"), "read", "--json", "--model", MODEL, *paths[i:i + 100]], capture_output=True, check=True).stdout.decode("utf-8"))["images"]
 t_mine = time.perf_counter() - t
 ocr = paddle_ocr(batch=1, engine="onnxruntime"); t = time.perf_counter()
 lines = same = boxes_differ = images_same = exact = 0; worst_score = 0.0; notes = []; theirs_all = []

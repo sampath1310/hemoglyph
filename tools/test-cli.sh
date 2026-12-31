@@ -48,7 +48,7 @@ expect "missing models"          1 '' 'get-models.ps1' read $img/tiny.png --mode
 expect "damaged model"           1 '' 'detection model: .*damaged' read $img/tiny.png --models "$w/m"
 expect "short character list"    1 '' 'its list has' read $img/tiny.png --models "$w/n"
 expect "doctor"                  0 '^ok: hemoglyph .* reads correctly$' '' doctor
-expect "doctor, JSON"            0 '"version":1,"ok":true' '' doctor --json
+expect "doctor, JSON"            0 '"version":1,"ok":true.*"model":"tiny"' '' doctor --json
 expect "doctor, no models"       1 '"code":"models_missing"' '' doctor --json --models nowhere
 expect "help"                    0 '^usage: hemoglyph read' '' --help
 expect "version"                 0 '^hemoglyph [0-9.]+$' '' --version
@@ -57,6 +57,16 @@ expect "unknown command"         2 '' 'unknown command: write' write x.png
 expect "unknown option"          2 '' 'unknown option for read: --fast' read x.png --fast
 expect "no image"                2 '' 'no image given' read
 expect "models without a folder" 2 '' 'needs a folder' read x.png --models
+expect "model without a name"    2 '' 'needs a name: tiny or mixed' read x.png --model
+expect "unknown model"           2 '' 'unknown model: small. Use tiny or mixed' read x.png --model small
+expect "JSON: unknown model"     2 '"code":"bad_arguments","message":"unknown model' '' read --json x.png --model small
+expect "tiny by name"            0 '^OK7$' '' read $img/tiny.png --model tiny
+expect "mixed isn't downloaded"  1 '"code":"models_missing".*get-models.ps1 -Model mixed' '' read --json $img/tiny.png --model mixed --models "$w/n"
+if [ -f models/small_rec/inference.onnx ]; then
+  expect "mixed: Japanese"       0 '^駅の改札口で待ち合わせましょう$' '' read --model mixed $img/print-ja.png
+  expect "mixed: English"        0 '^Invoice No. 20418-B Total: \$1,284.50$' '' read --model mixed $img/print-en.png
+  expect "mixed: doctor"         0 '"ok":true.*"model":"mixed"' '' doctor --json --model mixed
+else echo "skip the mixed model: run tools/get-models.ps1 -Model mixed"; fi
 expect "mcp without a folder"    2 '' 'at least one --allow' mcp
 expect "mcp with a wrong folder" 1 '' 'allow' mcp --allow nowhere
 "$exe" read --json $img/*.png no-such.png >"$t/all.json" 2>/dev/null

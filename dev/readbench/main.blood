@@ -1,6 +1,6 @@
 /// Times reading every reference image, the way tools/baseline/measure.py times PaddleOCR: file
 /// reading and decoding included, each image once to warm up, then the whole set repeatedly.
-///   hemoglyph-readbench SECONDS [FOLDER]
+///   hemoglyph-readbench SECONDS [FOLDER] [--steps] [--model mixed]
 namespace hemoglyph.dev.readbench
 
 priv fn ms(from: u64, to: u64) -> f64 { (to - from).to_f64() / 1000000.0 }
@@ -14,9 +14,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.I
     provide { std.tasks.PoolTasks } {
         let args = std.os.args()
         let seconds = if args.len() > 0 { std.text.parse_i64(args[0])?.to_u64() } else { 10 }
-        let folder = if args.len() > 1 { args[1].clone() } else { "testdata/images" }
+        let rec = if args.contains("mixed") { "small_rec" } else { "tiny_rec" }
+        let folder = if args.len() > 1 && !args[1].starts_with("--") { args[1].clone() } else { "testdata/images" }
         let begin = std.perf.now_ns()
-        let r = hemoglyph.reading.Reader.new(hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_det/inference.onnx")?)?, hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_rec/inference.onnx")?)?, hemoglyph.reading.characters(std.sys.Fs.read_text("models/tiny_rec/inference.yml")?)?)?
+        let r = hemoglyph.reading.Reader.new(hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_det/inference.onnx")?)?, hemoglyph.onnx.parse(std.sys.Fs.read("models/$rec/inference.onnx")?)?, hemoglyph.reading.characters(std.sys.Fs.read_text("models/$rec/inference.yml")?)?)?
         std.sys.Stdio.write_out("loading the models: ${ms(begin, std.perf.now_ns())} ms\n")?
         let d = hemoglyph.reading.Desk.new()
         let names: Vec<str> = []
@@ -24,7 +25,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.I
         names.sort()
         let (whole, decoding, finding) = (Vec.new<Vec<f64>>(), Vec.new<Vec<f64>>(), Vec.new<Vec<f64>>())
         for _ in names { whole.push([]); decoding.push([]); finding.push([]) }
-        if args.contains("--steps") { steps(names, folder)?; return }
+        if args.contains("--steps") { steps(names, folder, rec)?; return }
         let (rounds, start) = (0u64, 0u64)
         while rounds < 4 || std.perf.now_ns() - start < seconds * 1000000000 {
             if rounds == 1 { start = std.perf.now_ns() }
@@ -57,9 +58,9 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.I
 }
 
 /// Times the parts of finding lines and of reading them on one thread.
-priv fn steps(names: [str], folder: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, hemoglyph.onnx.Error, hemoglyph.engine.Error, image.Error } {
+priv fn steps(names: [str], folder: str, model: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, hemoglyph.onnx.Error, hemoglyph.engine.Error, image.Error } {
     let det = hemoglyph.engine.Engine.new(hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_det/inference.onnx")?)?, 3)?
-    let rec = hemoglyph.engine.Engine.classifier(hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_rec/inference.onnx")?)?, 3)?
+    let rec = hemoglyph.engine.Engine.classifier(hemoglyph.onnx.parse(std.sys.Fs.read("models/$model/inference.onnx")?)?, 3)?
     let (k, q, table) = (hemoglyph.engine.Work.new(), hemoglyph.engine.Work.new(), hemoglyph.vision.Cubic.new())
     let sums: [f64; 7] = [0.0; 7]
     for name in names {

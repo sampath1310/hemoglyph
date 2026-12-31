@@ -1,0 +1,105 @@
+namespace hemoglyph.nn.fast
+
+/// Shifts and scales the first `c` channels of each pixel so that their mean is 0 and their variance 1.
+@overflow(wrap)
+pub fn normalize(c: u64, epsilon: f32, mut y: [f32]) {
+    let s = padded(c)
+    let whole = c / 8 * 8
+    let share = 1.0 / c.to_f32()
+    let at: u64 = 0
+    while at < y.len() {
+        let sum = std.simd.f32x8.splat(0.0)
+        let i: u64 = 0
+        while i < whole { sum += std.simd.f32x8.load_slice(y, at + i); i += 8 }
+        let mean = sum.reduce_add()
+        while i < c { mean += y[at + i]; i += 1 }
+        mean *= share
+        let (m, squares) = (std.simd.f32x8.splat(mean), std.simd.f32x8.splat(0.0))
+        i = 0
+        while i < whole { let v = std.simd.f32x8.load_slice(y, at + i) - m; squares = v.fma(v, squares); i += 8 }
+        let variance = squares.reduce_add()
+        while i < c { variance += (y[at + i] - mean) * (y[at + i] - mean); i += 1 }
+        let k = std.simd.f32x8.splat(1.0 / std.f32.sqrt(variance * share + epsilon))
+        i = 0
+        while i < s { std.simd.f32x8.store_slice((std.simd.f32x8.load_slice(y, at + i) - m) * k, mut y, at + i); i += 8 }
+        at += s
+    }
+}
+
+/// Lets every pixel of a row gather values from all others, by how well its query matches their keys.
+///
+/// Each pixel of `x` holds the queries of all heads, then the keys, then the values. A head has `d`
+/// channels. Keys and values are rearranged once in `Attention.new`, and rows can then be computed apart.
+pub struct Attention {
+    priv heads: u64
+    priv d: u64
+    priv pixels: u64
+    /// For each head and channel, that channel of every pixel's key.
+    priv keys: Vec<f32>
+    /// For each head and pixel, its value.
+    priv values: Vec<f32>
+}
+
+@overflow(wrap)
+pub fn Attention.new(x: [f32], heads: u64, d: u64) -> Attention {
+    let xs = padded(3 * heads * d)
+    let n = x.len() / xs
+    let (ns, ds) = (padded(n), padded(d))
+    let (keys, values) = (Vec.filled<f32>(heads * d * ns, 0.0), Vec.filled<f32>(heads * n * ds, 0.0))
+    for h in 0..heads {
+        for i in 0..n {
+            let (k, v) = (i * xs + (heads + h) * d, i * xs + (2 * heads + h) * d)
+            for c in 0..d {
+                keys[(h * d + c) * ns + i] = x[k + c]
+                values[(h * n + i) * ds + c] = x[v + c]
+            }
+        }
+    }
+    Attention { heads, d, pixels: n, keys, values }
+}
+
+/// Computes the pixels from `first` on into `y`. Queries are multiplied by `factor`.
+@overflow(wrap)
+pub fn Attention.run(a: Attention, x: [f32], first: u64, factor: f32, mut y: [f32]) {
+    let (heads, d, n) = (a.heads, a.d, a.pixels)
+    let (xs, ys, ns, ds) = (padded(3 * heads * d), padded(heads * d), padded(n), padded(d))
+    let (match_, share, sum) = (Vec.filled<f32>(ns, 0.0), Vec.filled<f32>(ns, 0.0), Vec.filled<f32>(ds, 0.0))
+    for p in 0..y.len() / ys {
+        for h in 0..heads {
+            let query = x[(first + p) * xs + h * d..(first + p) * xs + (h + 1) * d]
+            let keys = a.keys[h * d * ns..(h + 1) * d * ns]
+            let j: u64 = 0
+            while j + 32 <= ns {
+                let (s0, s1, s2, s3) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
+                for c in 0..d {
+                    let (q, k) = (std.simd.f32x8.splat(query[c] * factor), c * ns + j)
+                    s0 = q.fma(std.simd.f32x8.load_slice(keys, k), s0)
+                    s1 = q.fma(std.simd.f32x8.load_slice(keys, k + 8), s1)
+                    s2 = q.fma(std.simd.f32x8.load_slice(keys, k + 16), s2)
+                    s3 = q.fma(std.simd.f32x8.load_slice(keys, k + 24), s3)
+                }
+                std.simd.f32x8.store_slice(s0, mut match_, j)
+                std.simd.f32x8.store_slice(s1, mut match_, j + 8)
+                std.simd.f32x8.store_slice(s2, mut match_, j + 16)
+                std.simd.f32x8.store_slice(s3, mut match_, j + 24)
+                j += 32
+            }
+            while j < ns {
+                let s = std.simd.f32x8.splat(0.0)
+                for c in 0..d { s = std.simd.f32x8.splat(query[c] * factor).fma(std.simd.f32x8.load_slice(keys, c * ns + j), s) }
+                std.simd.f32x8.store_slice(s, mut match_, j)
+                j += 8
+            }
+            softmax(match_, n, mut share)
+            let values = a.values[h * n * ds..(h + 1) * n * ds]
+            let c: u64 = 0
+            while c < ds {
+                let s = std.simd.f32x8.splat(0.0)
+                for i in 0..n { s = std.simd.f32x8.splat(share[i]).fma(std.simd.f32x8.load_slice(values, i * ds + c), s) }
+                std.simd.f32x8.store_slice(s, mut sum, c)
+                c += 8
+            }
+            for i in 0..d { y[p * ys + h * d + i] = sum[i] }
+        }
+    }
+}

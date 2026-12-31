@@ -1,0 +1,46 @@
+stage:   9
+title:   mixed model, 21 images, tools taking turns
+date:    2026-12-31 18:44:54
+commit:  944773e + local changes
+command: env HEMOGLYPH_MODEL=mixed tools/baseline/.venv/Scripts/python.exe tools/baseline/final.py warm 3
+exit:    0
+seconds: 238.59
+---
+round 1: Blood, default threads: 4580 ms
+round 1: Blood, 6 threads: 5339 ms
+round 1: PaddleOCR, ONNX Runtime, 6 threads, batch 1 (its best): 8153 ms
+round 2: PaddleOCR, ONNX Runtime, 6 threads, batch 1 (its best): 8228 ms
+round 2: Blood, 6 threads: 5392 ms
+round 2: Blood, default threads: 4645 ms
+round 3: Blood, default threads: 4691 ms
+round 3: Blood, 6 threads: 5471 ms
+round 3: PaddleOCR, ONNX Runtime, 6 threads, batch 1 (its best): 8214 ms
+| Tool | 21 images, ms (range) | Time compared with Blood |
+|---|---|---|
+| Blood, default threads | 4,645 (4,580 to 4,691) | 1.0x |
+| Blood, 6 threads | 5,392 (5,339 to 5,471) | 1.2x |
+| PaddleOCR, ONNX Runtime, 6 threads, batch 1 (its best) | 8,214 (8,153 to 8,228) | 1.8x |
+
+| Image, ms | Blood, default threads | Blood, 6 threads | PaddleOCR, ONNX Runtime, 6 threads, batch 1 (its best) |
+|---|---|---|---|
+| blank | 3.8 | 3.4 | 6.3 |
+| blurred-noisy | 60.7 | 69.6 | 110.6 |
+| dark-mode | 66.9 | 74.6 | 119.5 |
+| general-1 | 185.3 | 208.5 | 344.4 |
+| low-contrast | 56.5 | 61.1 | 96.0 |
+| photo-en-1 | 169.7 | 179.3 | 302.7 |
+| photo-en-2 | 553.2 | 649.3 | 1008.2 |
+| photo-en-3 | 1525.2 | 1789.9 | 2518.1 |
+| photo-ja-1 | 574.2 | 693.7 | 1074.4 |
+| photo-zh-1 | 373.2 | 428.4 | 682.8 |
+| photo-zh-2 | 80.0 | 89.7 | 161.8 |
+| photo-zh-3 | 349.3 | 416.4 | 635.9 |
+| photo-zh-4 | 35.8 | 37.8 | 66.7 |
+| photo-zh-5 | 54.3 | 54.4 | 112.0 |
+| print-en-serif-dense | 279.5 | 331.9 | 503.6 |
+| print-en | 78.9 | 88.3 | 138.9 |
+| print-ja | 35.7 | 37.0 | 52.5 |
+| print-zh | 39.9 | 40.9 | 61.0 |
+| slanted | 61.9 | 67.2 | 109.8 |
+| tiny | 13.9 | 12.1 | 10.7 |
+| vertical | 49.9 | 52.3 | 79.3 |

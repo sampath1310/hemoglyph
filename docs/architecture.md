@@ -46,7 +46,9 @@ Lines are read at the same time, one per thread, longest first. With eight lines
   step, so data is touched while it is still in the processor's fast memory.
 - **Channels are stored last**, in groups of eight, which is what one AVX2 instruction handles.
 - **Memory is planned once per image size** and reused. Steps work in place where they can.
-- **Only the winner is kept** at the last step of recognition, not a share for each of 6,906 characters.
+- **Only the winner is kept** at the last step of recognition, not a share for each of 6,906 characters (18,710 in the mixed model).
+- **Known patterns become one step.** The mixed model's attention and layer normalisation are spread over many small operations in the
+  file. The engine recognises them and runs each as one.
 
 ## Where it can grow
 
@@ -54,7 +56,7 @@ Each of these is a single place, so that a change stays small:
 
 | Change | Place |
 |---|---|
-| Other models with the same operations | `cli/read.blood` names the files; `hemoglyph.open` takes any detection and recognition pair |
+| Other models with the same operations | `Model` and `load` in `cli/read.blood` name the files, `tools/get-models.ps1` downloads them; `hemoglyph.open` takes any detection and recognition pair |
 | A new network operation | A plain version, a fast version and a case in `engine/build.blood` |
 | Another way to decide what is a line | `boxes` in `reading/detect.blood` |
 | Another processor | `nn/fast/` only |

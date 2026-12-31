@@ -9,6 +9,7 @@ R2 = np.float32(2 ** 0.5)
 class G:
     def __init__(s): s.n, s.w, s.k = [], [], 0
     def c(s, a): s.k += 1; name = f"w{s.k}"; s.w.append(nh.from_array(np.asarray(a, np.float32), name)); return name
+    def i(s, *a): s.k += 1; name = f"w{s.k}"; s.w.append(nh.from_array(np.asarray(a, np.int64), name)); return name
     def op(s, kind, *x, **a): s.k += 1; o = f"t{s.k}"; used.add(kind); s.n.append(h.make_node(kind, list(x), [o], name=f"{kind}_{s.k}", **a)); return o
     def r(s, *d): return s.c(rng.uniform(-1, 1, d))
     def conv(s, x, i, o, k, st=(1, 1), g=1, bias=True, **a):
@@ -51,5 +52,21 @@ a = swish(g.op("Squeeze", g.conv(g.op("Unsqueeze", a, axes=[2]), 24, 24, (1, 5),
 a = swish(g.op("Squeeze", g.conv(g.op("Unsqueeze", a, axes=[2]), 24, 24, (1, 1), bias=False), axes=[2]), 24)
 a = g.op("Transpose", a, perm=[0, 2, 1]); a = g.op("Identity", g.op("Add", g.op("MatMul", a, g.r(24, 12)), g.r(12)))
 g.save("recognition_end", g.op("Softmax", g.op("Add", g.op("MatMul", a, g.r(12, 50)), g.r(50)), axis=2), [1, 24, 3, 16])
-need = {n.op_type for k in ("det", "rec") for n in onnx.load(os.path.join(MODELS, "tiny_" + k, "inference.onnx")).graph.node}
+def swish1(g, x): return g.op("Mul", x, g.op("Sigmoid", x))
+g = G(); a = swish1(g, g.bn(g.conv("x", 6, 12, (1, 1)), 12)); g.save("swish", g.op("Add", a, swish1(g, g.op("Relu", a))), [1, 6, 4, 5])
+def norm(g, x, c):
+    d = g.op("Sub", x, g.op("ReduceMean", x, axes=[-1])); v = g.op("ReduceMean", g.op("Pow", d, g.c(np.float32(2))), axes=[-1])
+    return g.op("Add", g.op("Mul", g.op("Div", d, g.op("Sqrt", g.op("Add", v, g.c(np.float32(1e-5))))), g.r(c)), g.r(c))
+def attend(g, x, c, heads):
+    d = c // heads; q = g.op("Transpose", g.op("Reshape", g.op("Add", g.op("MatMul", x, g.r(c, 3 * c)), g.r(3 * c)), g.i(0, -1, 3, heads, d)), perm=[2, 0, 3, 1, 4])
+    q, k, v = (g.op("Squeeze", g.op("Slice", q, g.i(n), g.i(n + 1), g.i(0), g.i(1)), axes=[0]) for n in range(3))
+    q = g.op("Reshape", g.op("Mul", q, g.c([np.float32(d ** -.5)])), g.op("Shape", q)); s = g.op("Softmax", g.op("MatMul", q, g.op("Transpose", k, perm=[0, 1, 3, 2])), axis=3)
+    a = g.op("Reshape", g.op("Transpose", g.op("MatMul", g.op("Identity", s), v), perm=[0, 2, 1, 3]), g.i(0, -1, c)); return g.op("Add", g.op("MatMul", a, g.r(c, c)), g.r(c))
+for name, c, heads, w in (("attention_odd", 15, 3, 11), ("attention_whole", 32, 2, 37)):
+    g = G(); a = swish1(g, g.conv("x", 8, c, (1, 1))); width = g.op("Squeeze", g.op("Slice", g.op("Shape", a), g.i(3), g.i(4), g.i(0), g.i(1)), axes=[0])
+    t = g.op("Transpose", g.op("Reshape", a, g.op("Concat", g.op("Slice", g.op("Shape", a), g.i(0), g.i(2), g.i(0)), g.i(-1), axis=0)), perm=[0, 2, 1])
+    t = g.op("Add", t, attend(g, norm(g, t, c), c, heads)); m = swish1(g, g.op("Add", g.op("MatMul", norm(g, t, c), g.r(c, 2 * c)), g.r(2 * c))); t = g.op("Add", t, g.op("Add", g.op("MatMul", m, g.r(2 * c, c)), g.r(c)))
+    t = g.op("Reshape", norm(g, t, c), g.op("Concat", g.i(0), g.i(1), g.op("Unsqueeze", width, axes=[0]), g.i(c), axis=0)); t = g.op("Add", g.op("Transpose", t, perm=[0, 3, 1, 2]), a)
+    g.save(name, g.op("Squeeze", t, axes=[2]), [1, 8, 1, w])
+need = {n.op_type for k in ("tiny_det", "tiny_rec", "small_rec") for n in onnx.load(os.path.join(MODELS, k, "inference.onnx")).graph.node}
 print("operations covered:", len(used & need), "of", len(need), "missing:", sorted(need - used)); print("bytes:", sum(os.path.getsize(os.path.join(OUT, f)) for f in os.listdir(OUT)))

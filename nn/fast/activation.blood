@@ -6,6 +6,8 @@ pub enum Act {
     None
     Relu
     Sigmoid
+    /// `v` times its sigmoid.
+    Swish
     Gelu
     Erf
     /// `alpha * v + beta`, limited to 0..1.
@@ -28,6 +30,10 @@ pub fn Act.apply(a: Act, mut y: [f32]) {
         .Sigmoid => {
             let one = std.simd.f32x8.splat(1.0)
             while i < n { std.simd.f32x8.store_slice(one / (one + exp8(-std.simd.f32x8.load_slice(y, i))), mut y, i); i += 8 }
+        },
+        .Swish => {
+            let one = std.simd.f32x8.splat(1.0)
+            while i < n { let v = std.simd.f32x8.load_slice(y, i); std.simd.f32x8.store_slice(v / (one + exp8(-v)), mut y, i); i += 8 }
         },
         .Gelu => while i < n { std.simd.f32x8.store_slice(gelu8(std.simd.f32x8.load_slice(y, i)), mut y, i); i += 8 },
         .Erf => while i < n { std.simd.f32x8.store_slice(erf8(std.simd.f32x8.load_slice(y, i)), mut y, i); i += 8 },

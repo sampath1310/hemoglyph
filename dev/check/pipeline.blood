@@ -6,44 +6,45 @@ priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.s
 priv const IMAGES: [str; 21] = ["blank", "blurred-noisy", "dark-mode", "general-1", "low-contrast", "photo-en-1", "photo-en-2", "photo-en-3", "photo-ja-1", "photo-zh-1", "photo-zh-2", "photo-zh-3", "photo-zh-4", "photo-zh-5", "print-en", "print-en-serif-dense", "print-ja", "print-zh", "slanted", "tiny", "vertical"]
 
 /// Compares each step from the image to the text with PaddleOCR's results.
-priv fn pipeline() -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, hemoglyph.testkit.BadTensor, hemoglyph.onnx.Error, hemoglyph.engine.Error, hemoglyph.reading.BadCharacters, image.Error } {
+priv fn pipeline() -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, hemoglyph.testkit.BadTensor, hemoglyph.onnx.Error, hemoglyph.engine.Error, hemoglyph.reading.BadCharacters, image.Error } {
     let failed: u64 = 0
-    let (det_graph, rec_graph) = (hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_det/inference.onnx")?)?, hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_rec/inference.onnx")?)?)
+    let (rec_folder, golden) = places_of()
+    let (det_graph, rec_graph) = (hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_det/inference.onnx")?)?, hemoglyph.onnx.parse(std.sys.Fs.read("models/$rec_folder/inference.onnx")?)?)
     let (det, rec) = (hemoglyph.engine.Engine.new(det_graph, 3)?, hemoglyph.engine.Engine.new(rec_graph, 3)?)
-    let r = hemoglyph.reading.Reader.new(det_graph, rec_graph, hemoglyph.reading.characters(std.sys.Fs.read_text("models/tiny_rec/inference.yml")?)?)?
+    let r = hemoglyph.reading.Reader.new(det_graph, rec_graph, hemoglyph.reading.characters(std.sys.Fs.read_text("models/$rec_folder/inference.yml")?)?)?
     let (d, table) = (hemoglyph.reading.Desk.new(), hemoglyph.vision.Cubic.new())
     let (lines, same, moved, far, scores) = (0u64, 0u64, 0u64, 0i64, 0.0f64)
     for name in IMAGES {
         let s = hemoglyph.vision.decode(std.sys.Fs.read("testdata/images/$name.png")?)?
-        let (want, want_scores) = places(std.sys.Fs.read_text("testdata/golden/$name.boxes.txt")?)?
+        let (want, want_scores) = places(std.sys.Fs.read_text("$golden/$name.boxes.txt")?)?
         // Box finding alone, from the reference probabilities.
-        let map = tensor("testdata/golden/$name.det_out.t32")?
+        let map = tensor("$golden/$name.det_out.t32")?
         let alone = hemoglyph.reading.boxes(map.data, map.dims[3], map.dims[2], s.w, s.h)
         let (off, note) = compare(alone, want)
         if off != 0 { failed += 1; say("  FAIL $name: boxes from the reference map: $note")? }
         for i in 0..std.num.min(alone.len(), want.len()) { scores = std.num.max(scores, (alone[i].score - want_scores[i]).abs()) }
-        if std.sys.Fs.exists("testdata/golden/$name.det_in.t32")? {
+        if std.sys.Fs.exists("$golden/$name.det_in.t32")? {
             let k = hemoglyph.engine.Work.new()
             hemoglyph.reading.detection_input(s, det, mut k)?
-            let reference = tensor("testdata/golden/$name.det_in.t32")?
+            let reference = tensor("$golden/$name.det_in.t32")?
             let worst = hemoglyph.testkit.max_error(planar(k.take_input(), det.input_gap(), reference.data.len() / 3), reference.data)
             if worst >= 0.001 { failed += 1 }
             say("  ${if worst < 0.001 { "ok  " } else { "FAIL" }} $name detection input: largest difference $worst")?
         }
         let (crops, differing, largest, inputs) = (0u64, 0u64, 0u64, 0.0f32)
         for i in 0..want.len() {
-            if !std.sys.Fs.exists("testdata/golden/$name.crop.$i.t32")? { break }
-            let (c, reference) = (hemoglyph.reading.cut(s, table, want[i]), tensor("testdata/golden/$name.crop.$i.t32")?)
+            if !std.sys.Fs.exists("$golden/$name.crop.$i.t32")? { break }
+            let (c, reference) = (hemoglyph.reading.cut(s, table, want[i]), tensor("$golden/$name.crop.$i.t32")?)
             crops += 1
             if c.h != reference.dims[0] || c.w != reference.dims[1] { failed += 1; say("  FAIL $name line $i: ${c.w}x${c.h} instead of ${reference.dims[1]}x${reference.dims[0]}")?; continue }
             for p in 0..c.data.len() {
                 let by = (c.data[p].to_i64() - reference.data[p].to_i64()).abs().to_u64()
                 if by > 0 { differing += 1; largest = std.num.max(largest, by) }
             }
-            if !std.sys.Fs.exists("testdata/golden/$name.rec_in.$i.t32")? { continue }
+            if !std.sys.Fs.exists("$golden/$name.rec_in.$i.t32")? { continue }
             let k = hemoglyph.engine.Work.new()
             hemoglyph.reading.recognition_input(c, rec, mut k)?
-            let wanted = tensor("testdata/golden/$name.rec_in.$i.t32")?
+            let wanted = tensor("$golden/$name.rec_in.$i.t32")?
             let worst = hemoglyph.testkit.max_error(planar(k.take_input(), rec.input_gap(), wanted.data.len() / 3), wanted.data)
             inputs = std.f32.max(inputs, worst)
             if worst >= 0.001 { failed += 1; say("  FAIL $name line $i recognition input: largest difference $worst")? }
@@ -56,7 +57,7 @@ priv fn pipeline() -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } f
         let (most, what) = compare(found, want)
         far = std.num.max(far, most)
         if most != 0 { moved += 1 }
-        let texts = std.sys.Fs.read_text("testdata/golden/$name.text.txt")?.split("\n")
+        let texts = std.sys.Fs.read_text("$golden/$name.text.txt")?.split("\n")
         let good: u64 = 0
         for i in 0..want.len() {
             lines += 1

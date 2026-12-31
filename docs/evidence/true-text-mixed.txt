@@ -1,0 +1,26 @@
+stage:   9
+title:   mixed model scored against the true text, 200 pages
+date:    2026-12-31 18:40:35
+commit:  944773e + local changes
+command: env HEMOGLYPH_MODEL=mixed tools/baseline/.venv/Scripts/python.exe tools/baseline/truth.py 2027 200
+exit:    0
+seconds: 149.02
+---
+| Text | Pages | Characters | Hemoglyph, right | PaddleOCR, right |
+|---|---|---|---|---|
+| English | 50 | 7,327 | 99.99% | 99.99% |
+| European | 50 | 6,875 | 99.67% | 99.67% |
+| Chinese | 50 | 2,974 | 99.97% | 99.97% |
+| Japanese | 50 | 4,191 | 99.31% | 99.31% |
+
+Pages with the same text in both: 200 of 200
+
+How often a line is entirely right, by its score:
+
+| Score | English | European | Chinese | Japanese |
+|---|---|---|---|---|
+| 0.98 to 1 | 251 of 255 | 215 of 228 | 208 of 208 | 194 of 200 |
+| 0.95 to 0.98 | 10 of 10 | 18 of 22 | 26 of 26 | 31 of 40 |
+| 0.9 to 0.95 | 1 of 1 | 1 of 2 | 0 of 1 | 4 of 8 |
+| 0.8 to 0.9 | 0 of 0 | 0 of 0 | 0 of 0 | 0 of 1 |
+| 0 to 0.8 | 0 of 0 | 0 of 0 | 0 of 0 | 0 of 0 |

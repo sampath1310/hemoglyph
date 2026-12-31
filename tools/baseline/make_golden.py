@@ -1,7 +1,7 @@
-"""Writes reference data for every image to testdata/golden/.
+"""Writes reference data for every image to testdata/golden/, or testdata/golden-mixed/ with HEMOGLYPH_MODEL=mixed.
 
 Runs PaddleOCR's own Python processing steps around ONNX Runtime, one text line at a time, and
-checks that the result agrees with PaddleOCR run normally on both of its engines.
+checks that the result agrees with PaddleOCR run normally on both of its engines (mixed: on ONNX Runtime).
 
   NAME.boxes.txt   one box per line: x0 y0 x1 y1 x2 y2 x3 y3 score, in reading order
   NAME.text.txt    one line per box: score, tab, text
@@ -20,7 +20,7 @@ DETAIL = {"print-en", "slanted", "vertical", "tiny", "photo-zh-1"}
 def main():
     os.makedirs(GOLDEN, exist_ok=True)
     det, rec = session("det"), session("rec")
-    chars = yaml.safe_load(open(os.path.join(MODELS, "tiny_rec", "inference.yml"), encoding="utf-8"))["PostProcess"]["character_dict"]
+    chars = yaml.safe_load(open(os.path.join(MODELS, REC, "inference.yml"), encoding="utf-8"))["PostProcess"]["character_dict"]
     resize = DetResizeForTest(limit_side_len=DET["limit_side_len"], limit_type=DET["limit_type"], max_side_limit=DET["max_side_limit"])
     norm = NormalizeImage(scale=1 / 255.0, mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225], order="hwc")
     post = DBPostProcess(thresh=DET["thresh"], box_thresh=DET["box_thresh"], unclip_ratio=DET["unclip_ratio"], max_candidates=3000)
@@ -48,6 +48,7 @@ def main():
         mine[name] = (np.array(boxes).tolist(), [t for _, t in texts])
         print(f"{name:22} input {x.shape[3]}x{x.shape[2]}  boxes {len(boxes):3}  characters {sum(len(t) for _, t in texts)}")
     for label, kw in (("PaddlePaddle, batch 1", {}), ("PaddlePaddle, batch 6", dict(batch=6)), ("ONNX Runtime, batch 1", dict(engine="onnxruntime"))):
+        if MODEL == "mixed" and "engine" not in kw: continue
         ocr = paddle_ocr(**kw); lines = same = boxdiff = 0
         for p in image_paths():
             r = ocr.predict(p)[0]; b, t = mine[stem(p)]

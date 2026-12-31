@@ -1,11 +1,13 @@
 namespace hemoglyph.cli
 
 test "arguments" {
-    assert request(["read", "a.png", "--json", "b.png"])? == Request { task: .Read { images: ["a.png", "b.png"] }, json: true, models: .None }
-    assert request(["read", "--models", "m", "--", "--json"])? == Request { task: .Read { images: ["--json"] }, json: false, models: .Some("m") }
-    assert request(["doctor", "--json"])? == Request { task: .Doctor, json: true, models: .None }
-    assert request(["mcp", "--allow", "a", "--allow", "b"])? == Request { task: .Serve { allowed: ["a", "b"] }, json: false, models: .None }
-    let mistakes: Vec<Vec<str>> = [["read", "--models"], ["read"], ["write"], ["mcp"], ["mcp", "--allow"], ["mcp", "--allow", "a", "b"], ["mcp", "--allow", "a", "--json"], ["doctor", "x"], ["read", "x", "--allow", "a"]]
+    assert request(["read", "a.png", "--json", "b.png"])? == Request { task: .Read { images: ["a.png", "b.png"] }, json: true, model: .Tiny, models: .None }
+    assert request(["read", "--models", "m", "--", "--json"])? == Request { task: .Read { images: ["--json"] }, json: false, model: .Tiny, models: .Some("m") }
+    assert request(["doctor", "--json"])? == Request { task: .Doctor, json: true, model: .Tiny, models: .None }
+    assert request(["mcp", "--allow", "a", "--allow", "b"])? == Request { task: .Serve { allowed: ["a", "b"] }, json: false, model: .Tiny, models: .None }
+    assert request(["read", "--model", "mixed", "a.png"])? == Request { task: .Read { images: ["a.png"] }, json: false, model: .Mixed, models: .None }
+    assert request(["mcp", "--allow", "a", "--model", "tiny"])? == Request { task: .Serve { allowed: ["a"] }, json: false, model: .Tiny, models: .None }
+    let mistakes: Vec<Vec<str>> = [["read", "x", "--model"], ["read", "x", "--model", "small"], ["doctor", "--model", "--json"], ["read", "--models"], ["read"], ["write"], ["mcp"], ["mcp", "--allow"], ["mcp", "--allow", "a", "b"], ["mcp", "--allow", "a", "--json"], ["doctor", "x"], ["read", "x", "--allow", "a"]]
     for wrong in mistakes {
         assert (try request(wrong)).ok() is .None
     }

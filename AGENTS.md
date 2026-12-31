@@ -8,7 +8,7 @@ No C, no Python and no other libraries at run time.
 ## Commands
 
 ```
-powershell -ExecutionPolicy Bypass -File tools/get-models.ps1    download the models (once)
+powershell -ExecutionPolicy Bypass -File tools/get-models.ps1 -Model mixed    download both models (once)
 blood check                                                      after every edit
 blood test                                                       after every edit
 blood build cli/main.blood -o hemoglyph.exe --release
@@ -73,14 +73,19 @@ repeats a run. Don't run `evolve.py` again just to get a luckier verdict.
 Close other programs first: a busy computer makes the speed figures unreliable. `python evolve/test_evolve.py` checks the
 judge itself.
 
-**Most promising next:** the small PP-OCRv6 models. Their character list has Japanese kana, which the tiny models can't
-read at all, but they are larger and will be slower.
+`evolve.py` judges only the default model, `tiny`. For a change that affects `mixed`, also run the mixed checks below and compare
+its speed by hand with `hemoglyph-readbench.exe 8 --model mixed`, built from `dev/readbench/main.blood`.
+
+**Most promising next:** let `evolve.py` judge the mixed model too, then make that model faster. About 87% of the time it takes
+to read a line goes to 1x1 convolutions that already run near the processor's limit, so look for work to leave out.
 
 ## Before you say it is done
 
 - `blood check` and `blood test` pass.
 - With the reference images (`tools/baseline/get_images.py`, then `make_golden.py`): `sh tools/test-cli.sh` passes, and so
   does `hemoglyph-check.exe`, built from `dev/check/main.blood`.
+- The same for the mixed model: `make_golden.py` with the environment variable `HEMOGLYPH_MODEL=mixed`, then
+  `hemoglyph-check.exe --model mixed`. `test-cli.sh` includes it when it is downloaded.
 - Advice in the skill has been tried, not assumed. Agents follow it to the letter.
 - Documents say what the program does now. Each fact is in one place: use in the skill, structure in
   `docs/architecture.md`, measurements in `docs/results.md`.

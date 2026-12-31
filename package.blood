@@ -2,7 +2,7 @@
 /// no network, no environment. The caller passes in bytes. Blood enforces this.
 Package {
     name: "hemoglyph"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: [.Scheduler]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]

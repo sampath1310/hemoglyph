@@ -1,0 +1,20 @@
+stage:   9
+title:   mixed model, cold start and memory
+date:    2026-12-31 18:46:31
+commit:  944773e + local changes
+command: env HEMOGLYPH_MODEL=mixed tools/baseline/.venv/Scripts/python.exe tools/baseline/final.py cold 5 testdata/images/tiny.png testdata/images/print-en.png testdata/images/photo-ja-1.png testdata/images/photo-en-3.png
+exit:    0
+seconds: 96.47
+---
+| Image | Tool | Launch to finished, ms (range) | Peak memory, MB |
+|---|---|---|---|
+| tiny | Blood | 76 (73 to 79) | 92 |
+| tiny | PaddleOCR, ONNX Runtime | 1,591 (1,530 to 1,622) | 227 |
+| print-en | Blood | 148 (144 to 155) | 92 |
+| print-en | PaddleOCR, ONNX Runtime | 1,702 (1,688 to 1,719) | 304 |
+| photo-ja-1 | Blood | 648 (644 to 715) | 213 |
+| photo-ja-1 | PaddleOCR, ONNX Runtime | 2,619 (2,608 to 2,721) | 564 |
+| photo-en-3 | Blood | 1,595 (1,582 to 1,604) | 359 |
+| photo-en-3 | PaddleOCR, ONNX Runtime | 4,175 (4,087 to 4,299) | 518 |
+
+Blood, all 21 images one after another: peak memory 435 MB

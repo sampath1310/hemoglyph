@@ -186,18 +186,20 @@ pub fn transpose(x: hemoglyph.nn.Tensor, perm: [u64]) -> hemoglyph.nn.Tensor fai
     out
 }
 
-/// Multiplies the last two dimensions of `x` by the matrix `w`.
+/// Multiplies the matrices in the last two dimensions of `x` by those of `w`. If `w` has only two
+/// dimensions, every matrix of `x` is multiplied by the same one.
 pub fn matmul(x: hemoglyph.nn.Tensor, w: hemoglyph.nn.Tensor) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
-    let rank = x.dims.len()
-    if rank < 2 || w.dims.len() != 2 || x.dims[rank - 1] != w.dims[0] || w.dims[0] == 0 { fail bad("matrix sizes don't match") }
-    let (inner, cols) = (w.dims[0], w.dims[1])
+    let (rank, deep) = (x.dims.len(), w.dims.len())
+    if rank < 2 || deep < 2 || (deep != 2 && x.dims[0..rank - 2] != w.dims[0..deep - 2]) || x.dims[rank - 1] != w.dims[deep - 2] || w.dims[deep - 2] == 0 { fail bad("matrix sizes don't match") }
+    let (rows, inner, cols) = (x.dims[rank - 2], w.dims[deep - 2], w.dims[deep - 1])
     let dims = x.dims.clone()
     dims[rank - 1] = cols
     let out = hemoglyph.nn.Tensor.zeros(move dims)?
     for r in 0..x.data.len() / inner {
+        let from = if deep == 2 { 0 } else { r / rows * inner * cols }
         for c in 0..cols {
             let sum: f32 = 0.0
-            for i in 0..inner { sum += x.data[r * inner + i] * w.data[i * cols + c] }
+            for i in 0..inner { sum += x.data[r * inner + i] * w.data[from + i * cols + c] }
             out.data[r * cols + c] = sum
         }
     }
@@ -218,4 +220,52 @@ pub fn softmax(x: hemoglyph.nn.Tensor) -> hemoglyph.nn.Tensor fails { hemoglyph.
         for i in 0..n { out.data[r * n + i] = (std.f64.exp((x.data[r * n + i] - top).to_f64()) / sum).to_f32() }
     }
     out
+}
+
+/// The mean over the last dimension, keeping it as length 1.
+pub fn mean_last(x: hemoglyph.nn.Tensor) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    let rank = x.dims.len()
+    if rank == 0 || x.dims[rank - 1] == 0 { fail bad("a mean needs values") }
+    let (n, dims) = (x.dims[rank - 1], x.dims.clone())
+    dims[rank - 1] = 1
+    let out = hemoglyph.nn.Tensor.zeros(move dims)?
+    for i in 0..out.data.len() {
+        let sum: f64 = 0.0
+        for v in x.data[i * n..(i + 1) * n] { sum += v.to_f64() }
+        out.data[i] = (sum / n.to_f64()).to_f32()
+    }
+    out
+}
+
+/// Keeps `from..to` of dimension `axis`.
+pub fn slice(x: hemoglyph.nn.Tensor, axis: u64, from: u64, to: u64) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    if axis >= x.dims.len() || from > to || to > x.dims[axis] { fail bad("a slice outside its tensor") }
+    let (outer, inner, dims) = (1u64, 1u64, x.dims.clone())
+    for i in 0..axis { outer *= dims[i] }
+    for i in axis + 1..dims.len() { inner *= dims[i] }
+    let (whole, out) = (dims[axis] * inner, Vec.new<f32>())
+    dims[axis] = to - from
+    for o in 0..outer { for v in x.data[o * whole + from * inner..o * whole + to * inner] { out.push(v) } }
+    hemoglyph.nn.Tensor.new(move dims, move out)?
+}
+
+/// Gives the values another shape. A length of 0 keeps that dimension, and one of -1 takes what is left.
+pub fn reshape(x: hemoglyph.nn.Tensor, shape: [i64]) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    let (dims, known, open) = (Vec.new<u64>(), 1u64, Option<u64>.None)
+    for i in 0..shape.len() {
+        if shape[i] == -1 {
+            if open is .Some(_) { fail bad("two open lengths in a shape") }
+            open = .Some(i)
+            dims.push(0)
+            continue
+        }
+        if shape[i] < 0 || (shape[i] == 0 && i >= x.dims.len()) { fail bad("a shape with an unknown length") }
+        dims.push(if shape[i] == 0 { x.dims[i] } else { shape[i].to_u64() })
+        known *= dims[i]
+    }
+    if open is .Some(i) {
+        if known == 0 || x.data.len() % known != 0 { fail bad("a shape that doesn't fit its values") }
+        dims[i] = x.data.len() / known
+    }
+    hemoglyph.nn.Tensor.new(move dims, x.data.clone())?
 }

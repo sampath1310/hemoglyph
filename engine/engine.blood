@@ -6,6 +6,8 @@ enum Kernel {
     Dense { k: hemoglyph.nn.fast.Dense }
     Enlarging { k: hemoglyph.nn.fast.Enlarging }
     PerChannel { scale: Vec<f32>, shift: Vec<f32> }
+    Normalize { epsilon: f32 }
+    Attention { heads: u64, factor: f32 }
     Plain { kind: Kind }
 }
 
@@ -57,6 +59,11 @@ priv fn offset(slot: u64) -> u64 { slot % 5 * 208 }
 /// Prepares a model whose input is an image with `channels` channels.
 pub fn Engine.new(g: hemoglyph.onnx.Graph, channels: u64) -> Engine fails { Error } {
     if g.inputs.len() != 1 || g.outputs.len() == 0 || channels == 0 { fail unsupported("inputs", "a model must have one input and an output") }
+    // Checked first, because nodes are also looked at before their turn.
+    for n in g.nodes {
+        let pair = match n.op { "Add" | "Sub" | "Mul" | "Div" | "Pow" | "MatMul" | "Reshape" => true, _ => false }
+        if n.outputs.len() == 0 || n.inputs.len() == 0 || (pair && n.inputs.len() != 2) { fail unsupported(n.name, "the wrong number of inputs or outputs") }
+    }
     let b = Builder.new(g)
     b.channels.push(channels)
     b.names.insert(g.inputs[0].clone(), Value { id: 0, form: .Image })
@@ -127,6 +134,8 @@ priv fn arrange(l: Layer, sources: [u64], o: u64, tight: bool) -> Kernel fails {
             while scale.len() % 8 != 0 { scale.push(1.0); shift.push(0.0) }
             Kernel.PerChannel { scale, shift }
         },
+        .Normalize => Kernel.Normalize { epsilon: l.factor },
+        .Attention => Kernel.Attention { heads: l.heads, factor: l.factor },
         _ => Kernel.Plain { kind: l.kind },
     }
 }
@@ -215,7 +224,7 @@ priv fn is_kind(s: Step, want: Kind) -> bool { match s.kernel { .Plain { kind } 
 priv fn works_in_place(s: Step) -> bool {
     if s.adds { return true }
     match s.kernel {
-        .PerChannel { .. } => true,
+        .PerChannel { .. } | .Normalize { .. } => true,
         .Plain { kind } => kind == .Activation || kind == .Add || kind == .Multiply || kind == .MultiplyPixel,
         _ => false,
     }
@@ -223,7 +232,7 @@ priv fn works_in_place(s: Step) -> bool {
 
 priv fn size(s: Step, h: u64, w: u64) -> (u64, u64) fails { Error } {
     match s.kernel {
-        .Pointwise { .. } | .PerChannel { .. } => (h, w),
+        .Pointwise { .. } | .PerChannel { .. } | .Normalize { .. } | .Attention { .. } => (h, w),
         .Depthwise { .. } | .Dense { .. } => slide(s, h, w)?,
         .Enlarging { .. } => (h * s.kh, w * s.kw),
         .Plain { kind } => match kind {
@@ -335,6 +344,20 @@ priv fn Engine.compute(e: Engine, k: Work, s: Step, held: u64, fresh: bool, thre
                 act.apply(mut part)
             }
         },
+        .Normalize { epsilon } => {
+            let (x, c) = (if fresh { e.values(k, v) } else { [] }, e.channels[v])
+            let turn = hemoglyph.nn.fast.rows_per_turn(y.len(), gap, 3, threads)
+            std.tasks.par_for_chunks_mut(mut y, turn * gap) { i, part =>
+                if fresh { copy(x[i * turn * gap..i * turn * gap + part.len()], mut part) }
+                hemoglyph.nn.fast.normalize(c, epsilon, mut part)
+            }
+        },
+        .Attention { heads, factor } => {
+            let x = e.values(k, v)
+            let a = hemoglyph.nn.fast.Attention.new(x, heads, e.channels[s.out] / heads)
+            let turn = hemoglyph.nn.fast.rows_per_turn(y.len(), gap, 2 * w, threads)
+            std.tasks.par_for_chunks_mut(mut y, turn * gap) { i, part => a.run(x, i * turn, factor, mut part) }
+        },
         .Plain { kind } => match kind {
             .Activation => {
                 let x = if fresh { e.values(k, v) } else { [] }
@@ -435,7 +458,7 @@ pub fn Engine.profile(e: Engine, mut k: Work, threads: bool) -> Vec<str> needs {
         let s = e.steps[i]
         let name = match s.kernel {
             .Pointwise { .. } => "1x1", .Depthwise { .. } => "depthwise", .Dense { .. } => "dense",
-            .Enlarging { .. } => "enlarging", .PerChannel { .. } => "per channel", .Plain { kind } => "$kind",
+            .Enlarging { .. } => "enlarging", .PerChannel { .. } => "per channel", .Normalize { .. } => "normalize", .Attention { .. } => "attention", .Plain { kind } => "$kind",
         }
         let v = s.ins[0]
         out.push("${t.to_f64() / 20000000.0} ms  $name ${s.kh}x${s.kw} ${s.act}: ${e.channels[v]}x${k.heights[v]}x${k.widths[v]} -> ${e.channels[s.out]}x${k.heights[s.out]}x${k.widths[s.out]}${if k.reuse[i] == .None { "" } else { " in place" }}")

@@ -158,23 +158,44 @@ priv fn attr(data: [u8], move r: proto.Reader) -> Attr fails { proto.Error } {
     a
 }
 
+/// Whole numbers are kept as `f32`, which is exact up to this size. Models use them for shapes.
+priv const EXACT: i64 = 16777216
+
+/// Little-endian 64-bit whole numbers. Incomplete ones at the end are left out.
+priv fn integers(b: [u8]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..b.len() / 8 {
+        let v: u64 = 0
+        for k in 0..8u64 { v = v | (b[i * 8 + k].to_u64() << (k * 8).to_u32()) }
+        out.push(v.cast_signed())
+    }
+    out
+}
+
 priv fn weight(data: [u8], move r: proto.Reader) -> Weight fails { Error, proto.Error } {
     let (name, kind) = ("", 0i64)
     let dims: Vec<i64> = []
     let values: Vec<f32> = []
+    let whole: Vec<i64> = []
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 => r.read_repeated_int64(data, f, mut dims)?,
             2 => kind = r.int64(data, f)?,
             4 => r.read_repeated_float(data, f, mut values)?,
+            7 => r.read_repeated_int64(data, f, mut whole)?,
             8 => name = r.string(data, f)?,
-            // Raw little-endian values have the same bytes as a packed float field.
-            9 => r.read_repeated_float(data, f, mut values)?,
+            // Raw little-endian values have the same bytes as a packed float field. The type comes first in a file.
+            9 => if kind == 7 { whole.append_move(integers(r.bytes(data, f)?)) } else { r.read_repeated_float(data, f, mut values)? },
             14 => if r.int64(data, f)? != 0 { fail Error.Unsupported("weight '$name' is stored outside the model file") },
             _ => {},
         }
     }
-    if kind != 1 { fail Error.Unsupported("weight '$name' has data type $kind; only 32-bit floats are supported") }
+    if kind == 7 && values.len() == 0 {
+        for v in whole {
+            if v > EXACT || v < -EXACT { fail Error.Unsupported("weight '$name' holds a whole number that is too large") }
+            values.push(v.to_f32())
+        }
+    } else if kind != 1 { fail Error.Unsupported("weight '$name' has data type $kind; only 32-bit floats and 64-bit whole numbers are supported") }
     let shape: Vec<u64> = []
     for d in dims {
         if d < 0 { fail Error.Unsupported("weight '$name' has a negative dimension") }

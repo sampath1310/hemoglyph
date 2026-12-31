@@ -1,0 +1,82 @@
+namespace hemoglyph.engine
+
+priv fn newer() -> Vec<str> { ["swish", "attention_odd", "attention_whole"] }
+
+test "attention, normalisation and shape nodes match ONNX Runtime, plain and fast" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in newer() {
+            let g = hemoglyph.onnx.parse(std.sys.Fs.read("testdata/ops/$name.onnx")?)?
+            let (x, want) = (tensor("testdata/ops/$name.in.t32")?, tensor("testdata/ops/$name.out.t32")?)
+            let plain = reference(g, x)?
+            assert plain.dims == want.dims
+            assert hemoglyph.testkit.close(plain.data, want.data, 0.00002, 0.0001)
+            let e = Engine.new(g, x.dims[1])?
+            let first: Vec<f32> = []
+            for threads in [false, true] {
+                let k = Work.new()
+                e.prepare(mut k, x.dims[2], x.dims[3])?
+                e.set_planar(mut k, x.data)
+                e.run(mut k, threads)
+                let got = result(e, k, false)
+                assert hemoglyph.testkit.close(got, want.data, 0.00005, 0.0005)
+                if threads { assert got == first } else { first = move got }
+            }
+        }
+    }
+}
+
+test "attention becomes one step, and a change to it is refused, not misread" {
+    provide { std.sys.Host } {
+        let g = hemoglyph.onnx.parse(std.sys.Fs.read("testdata/ops/attention_odd.onnx")?)?
+        let e = Engine.new(g, 8)?
+        let (attention, normal) = (0u64, 0u64)
+        for s in e.steps { match s.kernel { .Attention { .. } => attention += 1, .Normalize { .. } => normal += 1, _ => {} } }
+        assert attention == 1 && normal == 3
+        // Each of these gives a graph that means something else.
+        for op in ["Softmax", "Sqrt", "Pow", "Slice", "Reshape"] {
+            let other = hemoglyph.onnx.parse(std.sys.Fs.read("testdata/ops/attention_odd.onnx")?)?
+            for i in 0..other.nodes.len() { if other.nodes[i].op == op { other.nodes[i].op = "Identity"; break } }
+            assert (try Engine.new(other, 8)).is_err()
+        }
+        for i in 0..g.nodes.len() {
+            if g.nodes[i].op != "Transpose" { continue }
+            let other = hemoglyph.onnx.parse(std.sys.Fs.read("testdata/ops/attention_odd.onnx")?)?
+            for a in 0..other.nodes[i].attrs.len() { let k = other.nodes[i].attrs[a].ints.clone()
+                let n = k.len()
+                let last = k[n - 1]
+                k[n - 1] = k[n - 2]
+                k[n - 2] = last
+                other.nodes[i].attrs[a].ints = move k }
+            assert (try Engine.new(other, 8)).is_err()
+        }
+    }
+}
+
+test "a model with altered nodes or bytes gives an error or runs, never a trap" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bytes = std.sys.Fs.read("testdata/ops/attention_odd.onnx")?
+        for _ in 0..1 + t.pick(3) { bytes[t.pick(bytes.len())] = t.pick(256).to_u8() }
+        let graphs: Vec<hemoglyph.onnx.Graph> = []
+        if (try hemoglyph.onnx.parse(bytes)).ok() is .Some(g) { graphs.push(g) }
+        // Whole nodes changed: something missing, repeated, or of another kind.
+        let g = hemoglyph.onnx.parse(std.sys.Fs.read("testdata/ops/attention_odd.onnx")?)?
+        let (i, j) = (t.pick(g.nodes.len()), t.pick(g.nodes.len()))
+        match t.pick(6) {
+            0 => g.nodes[i].inputs.truncate(t.pick(2)),
+            1 => g.nodes[i].outputs.truncate(0),
+            2 => g.nodes[i].op = g.nodes[j].op.clone(),
+            3 => g.nodes[i].inputs = g.nodes[j].inputs.clone(),
+            4 => { let k = t.pick(g.weights.len()); if g.weights[k].tensor.data.len() > 0 { g.weights[k].tensor.data[0] = ([-1.0f32, 0.0, 3.0, 1000000.0])[t.pick(4)] } },
+            _ => g.nodes[i].attrs.truncate(0),
+        }
+        graphs.push(move g)
+        for one in graphs {
+            if (try Engine.new(one, 8)).ok() is .Some(e) {
+                let k = Work.new()
+                if (try e.prepare(mut k, 1, 9)).is_err() { continue }
+                e.set_planar(mut k, hemoglyph.testkit.noise(72, seed))
+                e.run(mut k, false)
+            }
+        }
+    }
+}

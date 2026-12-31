@@ -3,7 +3,7 @@ import sys, tempfile, shutil, json, subprocess; sys.stdout.reconfigure(encoding=
 from common import *
 sys.path.insert(0, os.path.join(ROOT, "evolve")); import evolve, pages
 folder = tempfile.mkdtemp(prefix="hemoglyph-truth-"); made = pages.make(int(sys.argv[1]), int(sys.argv[2]), folder); mine = []; paths = [m[0] for m in made]
-for i in range(0, len(paths), 100): mine += json.loads(subprocess.run([os.path.join(ROOT, "hemoglyph.exe"), "read", "--json", *paths[i:i + 100]], capture_output=True, check=True).stdout)["images"]
+for i in range(0, len(paths), 100): mine += json.loads(subprocess.run([os.path.join(ROOT, "hemoglyph.exe"), "read", "--json", "--model", MODEL, *paths[i:i + 100]], capture_output=True, check=True).stdout)["images"]
 ocr = paddle_ocr(batch=1, engine="onnxruntime"); theirs = [ocr.predict(p)[0]["rec_texts"] for p in paths]; shutil.rmtree(folder)
 print("| Text | Pages | Characters | Hemoglyph, right | PaddleOCR, right |\n|---|---|---|---|---|")
 for k in pages.KINDS:

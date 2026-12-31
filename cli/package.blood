@@ -1,7 +1,7 @@
 /// The `hemoglyph` command and MCP server.
 Package {
     name: "hemoglyph.cli"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     entry: "hemoglyph.cli.main"
     caps: [.Fs, .Stdio, .Process, .Env, .Scheduler]

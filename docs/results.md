@@ -36,6 +36,9 @@ different place. The cause is rounding: a value lands on the other side of a thr
 64-bit precision. Hemoglyph matches that on 7 and ONNX Runtime on 1 (logs: [seeds 1 to 3](evidence/judged-in-64-bit.txt),
 [seed 4](evidence/judged-in-64-bit-seed-4.txt)).
 
+Everything above and in the next section is about the default model, `tiny`, and was measured with 0.1.0. In 0.2.0 it gave the same text
+on 160 new pages, at the same speed. [The mixed model](#the-mixed-model) has its own section.
+
 ## Speed
 
 Reading the 21 reference images with the models already loaded, image decoding included. Tools took turns, three rounds, median and
@@ -78,6 +81,45 @@ The networks alone, median milliseconds (logs: [ONNX Runtime](evidence/models-on
 On one thread both are about equal. Hemoglyph gains by reading lines at the same time, by a detection network that uses threads
 better, and by starting without Python. One line of text on several threads is slower than in ONNX Runtime.
 
+## The mixed model
+
+`--model mixed` finds lines with the same tiny network and reads them with PP-OCRv6 small. It is new in 0.2.0 and was measured on 31
+December 2026 on the same PC. PaddleOCR used the same two networks with ONNX Runtime.
+
+**Against the true text**, on 200 other pages of the same kind ([log](evidence/true-text-mixed.txt)):
+
+| Text | Characters | Hemoglyph, right | PaddleOCR, right |
+|---|---|---|---|
+| English | 7,327 | 99.99% | 99.99% |
+| Other European languages | 6,875 | 99.67% | 99.67% |
+| Chinese | 2,974 | 99.97% | 99.97% |
+| Japanese | 4,191 | 99.31% | 99.31% |
+
+Both gave the same text on all 200 pages. They also gave the same text and the same corners in 100 generated images with 1,371 lines
+([log](evidence/same-text-mixed-seed-6.txt)), and in the 21 reference images with 550 lines.
+
+**Reading the 21 reference images** with the models loaded, median and range of three rounds ([log](evidence/speed-mixed.txt)):
+
+| Tool | Time | Compared with Hemoglyph |
+|---|---|---|
+| **Hemoglyph, default (16 threads)** | **4,645 ms** (4,580 to 4,691) | |
+| Hemoglyph, 6 threads | 5,392 ms (5,339 to 5,471) | 1.2x as long |
+| PaddleOCR, ONNX Runtime, 6 threads, one line at a time | 8,214 ms (8,153 to 8,228) | 1.8x |
+
+**From launch to finished output**, 5 runs each, and peak memory ([log](evidence/cold-start-and-memory-mixed.txt)):
+
+| Image | Hemoglyph | PaddleOCR, ONNX Runtime |
+|---|---|---|
+| tiny (1 line) | 76 ms, 92 MB | 1,591 ms, 227 MB |
+| print-en (6 lines) | 148 ms, 92 MB | 1,702 ms, 304 MB |
+| photo-ja-1 (114 lines) | 648 ms, 213 MB | 2,619 ms, 564 MB |
+| photo-en-3 (long lines) | 1,595 ms, 359 MB | 4,175 ms, 518 MB |
+
+All 21 images one after another take 435 MB at most.
+
+So `mixed` takes about three times as long as `tiny` on these images, and up to four times on long lines. The lead over PaddleOCR is
+smaller than with `tiny`, because more of the time goes to the network's own arithmetic.
+
 ## What these results don't show
 
 - **Other computers.** Everything was measured on one PC.
@@ -100,3 +142,6 @@ python tools/baseline/judge.py --texts IMAGE...    in 64-bit precision
 python tools/baseline/final.py warm 3              speed
 python tools/baseline/final.py cold 7 IMAGE...     cold start and memory
 ```
+
+For the mixed model, download it, set the environment variable `HEMOGLYPH_MODEL=mixed` for the Python scripts, and add `--model mixed`
+to `hemoglyph-check.exe`. `judge.py` only works with the tiny model.

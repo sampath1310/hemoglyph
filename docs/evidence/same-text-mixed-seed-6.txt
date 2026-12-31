@@ -1,0 +1,15 @@
+stage:   9
+title:   mixed model, 100 new images compared with PaddleOCR, seed 6
+date:    2026-12-31 18:40:21
+commit:  944773e + local changes
+command: env HEMOGLYPH_MODEL=mixed tools/baseline/.venv/Scripts/python.exe tools/baseline/compare_new.py 6 100
+exit:    0
+seconds: 132.67
+---
+
+seed 6: 100 images, 1371 lines
+same text: 1371 of 1371 lines
+images with different boxes: 0
+images identical in every way: 100 of 100
+largest score difference: 0.000024
+time, loading included for the Blood tool only: 16.3 s and 110.5 s

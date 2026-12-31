@@ -1,20 +1,34 @@
 namespace hemoglyph.cli
 
-const NO_MODELS: str = "Run tools/get-models.ps1 to download the models, or name their folder with --models."
+/// Which networks read. Both find the lines with the tiny detection network.
+@derive(Copy, Eq, Show)
+pub enum Model {
+    /// Reads the lines with the tiny network: fast, but it knows no Japanese kana.
+    Tiny
+    /// Reads the lines with the small network: slower, more accurate, and it knows kana.
+    Mixed
+}
 
-/// Loads the models from a folder.
-pub fn load(folder: str) -> hemoglyph.Ocr needs { std.sys.Fs } fails { Problem } {
+const NAMES: str = "tiny or mixed"
+
+pub fn Model.named(name: str) -> Option<Model> { if name == "tiny" { .Some(.Tiny) } else if name == "mixed" { .Some(.Mixed) } else { .None } }
+pub fn Model.name(m: Model) -> str { match m { .Tiny => "tiny", .Mixed => "mixed" } }
+
+/// Loads a model's files from the folder that holds all of them.
+pub fn load(folder: str, model: Model) -> hemoglyph.Ocr needs { std.sys.Fs } fails { Problem } {
+    let (rec, get) = match model { .Tiny => ("tiny_rec", ""), .Mixed => ("small_rec", " -Model mixed") }
+    let advice = "Run tools/get-models.ps1$get to download the models, or name their folder with --models."
     let files: Vec<Vec<u8>> = []
-    for path in ["$folder/tiny_det/inference.onnx", "$folder/tiny_rec/inference.onnx", "$folder/tiny_rec/inference.yml"] {
+    for path in ["$folder/tiny_det/inference.onnx", "$folder/$rec/inference.onnx", "$folder/$rec/inference.yml"] {
         match try std.sys.Fs.read(path) {
             .Ok(bytes) => files.push(move bytes),
-            .Err(e) => { fail Problem { code: "models_missing", message: "can't read a model file: $e. $NO_MODELS" } },
+            .Err(e) => { fail Problem { code: "models_missing", message: "can't read a model file: $e. $advice" } },
         }
     }
-    let .Ok(chars) = try files[2].to_str() else { fail Problem { code: "models_unusable", message: "$folder/tiny_rec/inference.yml is not text. $NO_MODELS" } }
+    let .Ok(chars) = try files[2].to_str() else { fail Problem { code: "models_unusable", message: "$folder/$rec/inference.yml is not text. $advice" } }
     match try hemoglyph.open(files[0], files[1], chars) {
         .Ok(o) => move o,
-        .Err(e) => { fail Problem { code: e.code(), message: "$folder: ${e.text()}. $NO_MODELS" } },
+        .Err(e) => { fail Problem { code: e.code(), message: "$folder: ${e.text()}. $advice" } },
     }
 }
 
@@ -27,8 +41,8 @@ pub fn read_file(mut o: hemoglyph.Ocr, path: str) -> hemoglyph.Page needs { std.
 }
 
 /// `hemoglyph read`: every image in the order given, whether it could be read or not.
-priv fn read_all(images: [str], models: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let o = match try load(models) { .Ok(o) => move o, .Err(p) => { return stop(p, json)? } }
+priv fn read_all(images: [str], models: str, model: Model, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let o = match try load(models, model) { .Ok(o) => move o, .Err(p) => { return stop(p, json)? } }
     let (failed, shown) = (false, 0u64)
     if json { std.sys.Stdio.write_out("{\"version\":$FORMAT,\"images\":[")? }
     for i in 0..images.len() {

@@ -1,5 +1,8 @@
-# Downloads the PP-OCRv6 tiny models into models/ and checks their SHA-256 values.
+# Downloads PP-OCRv6 models into models/ and checks their SHA-256 values.
+#   get-models.ps1                 for `--model tiny`, the default: 6 MB
+#   get-models.ps1 -Model mixed    for `--model mixed` too: 28 MB in all
 # Files that are already correct are not downloaded again.
+param([ValidateSet('tiny', 'mixed')][string]$Model = 'tiny')
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -10,6 +13,10 @@ $files = @(
     @{ Dir = 'tiny_rec'; Name = 'inference.onnx'; Repo = 'PP-OCRv6_tiny_rec_onnx'; Rev = '2612ab37152ae0a677521bae4e1e3d4fb4cf7c30'; Sha = '9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6' }
     @{ Dir = 'tiny_rec'; Name = 'inference.yml';  Repo = 'PP-OCRv6_tiny_rec_onnx'; Rev = '2612ab37152ae0a677521bae4e1e3d4fb4cf7c30'; Sha = '66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1' }
 )
+if ($Model -eq 'mixed') {
+    $files += @{ Dir = 'small_rec'; Name = 'inference.onnx'; Repo = 'PP-OCRv6_small_rec_onnx'; Rev = 'b8f84f0b80c529de40b4fbb3544b84fa7233a513'; Sha = '5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634' }
+    $files += @{ Dir = 'small_rec'; Name = 'inference.yml';  Repo = 'PP-OCRv6_small_rec_onnx'; Rev = 'b8f84f0b80c529de40b4fbb3544b84fa7233a513'; Sha = 'ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1' }
+}
 foreach ($f in $files) {
     $label = "$($f.Dir)/$($f.Name)"
     $dir = Join-Path $root $f.Dir

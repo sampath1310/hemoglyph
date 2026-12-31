@@ -2,7 +2,7 @@ namespace hemoglyph.engine
 
 /// What a layer does, before its weights are arranged for the fast kernels.
 @derive(Copy, Eq, Show)
-enum Kind { Conv, Enlarging, PerChannel, Activation, Add, Multiply, MultiplyPixel, Mean, MaxPool, AveragePool, Repeat, Concat, Softmax }
+enum Kind { Conv, Enlarging, PerChannel, Activation, Add, Multiply, MultiplyPixel, Mean, MaxPool, AveragePool, Repeat, Concat, Softmax, Normalize, Attention }
 
 /// How ONNX sees a value. In memory they are all the same: rows of pixels with their channels together.
 @derive(Copy, Eq, Show)
@@ -13,6 +13,8 @@ enum Form {
     Line
     /// `[1, W, C]`, with a height of 1
     Steps
+    /// `[1, 1, W, C]`
+    Rows
 }
 
 struct Layer {
@@ -29,6 +31,10 @@ struct Layer {
     act: hemoglyph.nn.fast.Act
     /// Whether the last input is added to the result before the activation.
     adds: bool
+    /// Of attention.
+    heads: u64
+    /// What attention multiplies its queries by, or what normalisation adds to the variance.
+    factor: f32
 }
 
 @derive(Copy)
@@ -43,6 +49,8 @@ struct Builder {
     flat: Vec<u64>
     names: Map<str, Value>
     weights: Map<str, u64>
+    /// Shapes that the model works out for itself. The width is `OPEN`.
+    sizes: Map<str, Vec<i64>>
     /// For each name, the name it is another view of.
     roots: Map<str, str>
     /// For each root name, the nodes that use its values.
@@ -51,10 +59,13 @@ struct Builder {
     done: Vec<bool>
 }
 
-priv fn is_view(op: str) -> bool { op == "Identity" || op == "Squeeze" || op == "Unsqueeze" || op == "Transpose" }
+/// A length that is only known when the model runs.
+priv const OPEN: i64 = -2
+
+priv fn is_view(op: str) -> bool { op == "Reshape" || op == "Identity" || op == "Squeeze" || op == "Unsqueeze" || op == "Transpose" }
 
 fn Builder.new(g: hemoglyph.onnx.Graph) -> Builder {
-    let b = Builder { layers: [], channels: [], flat: [], names: Map.new(), weights: Map.new(), roots: Map.new(), users: Map.new(), done: Vec.filled(g.nodes.len(), false) }
+    let b = Builder { layers: [], channels: [], flat: [], names: Map.new(), weights: Map.new(), sizes: Map.new(), roots: Map.new(), users: Map.new(), done: Vec.filled(g.nodes.len(), false) }
     for i in 0..g.weights.len() { b.weights.insert(g.weights[i].name.clone(), i) }
     for i in 0..g.nodes.len() {
         let n = g.nodes[i]
@@ -63,6 +74,8 @@ fn Builder.new(g: hemoglyph.onnx.Graph) -> Builder {
             b.roots.insert(n.outputs[0].clone(), move r)
             continue
         }
+        // Asking for a value's shape doesn't use the value.
+        if n.op == "Shape" { continue }
         for name in n.inputs {
             let r = b.root(name)
             let list = (try b.users.get(r)) .ok() ?? []
@@ -116,7 +129,7 @@ priv fn Builder.weight(b: Builder, g: hemoglyph.onnx.Graph, n: hemoglyph.onnx.No
 priv fn Builder.push(mut b: Builder, n: hemoglyph.onnx.Node, kind: Kind, move ins: Vec<u64>, channels: u64, form: Form) -> u64 {
     let id = b.channels.len()
     b.channels.push(channels)
-    b.layers.push(Layer { kind, node: n.name.clone(), ins, out: id, weight: [], bias: [], kh: 1, kw: 1, spec: hemoglyph.nn.ConvSpec {}, act: .None, adds: false })
+    b.layers.push(Layer { kind, node: n.name.clone(), ins, out: id, weight: [], bias: [], kh: 1, kw: 1, spec: hemoglyph.nn.ConvSpec {}, act: .None, adds: false, heads: 0, factor: 0.0 })
     b.names.insert(n.outputs[0].clone(), Value { id, form })
     b.layers.len() - 1
 }
@@ -184,7 +197,7 @@ priv fn per_channel_shape(dims: [u64], form: Form) -> bool {
     match form {
         .Image => rank >= 3 && dims[rank - 1] == 1 && dims[rank - 2] == 1 && dims[rank - 3] == n,
         .Line => rank >= 2 && dims[rank - 1] == 1 && dims[rank - 2] == n,
-        .Steps => dims[rank - 1] == n,
+        .Steps | .Rows => dims[rank - 1] == n,
     }
 }
 
@@ -192,6 +205,7 @@ fn Builder.node(mut b: Builder, g: hemoglyph.onnx.Graph, i: u64) fails { Error }
     let n = g.nodes[i]
     if b.done[i] { return }
     if n.outputs.len() == 0 || n.inputs.len() == 0 { fail unsupported(n.name, "no inputs or outputs") }
+    if b.shape_work(g, n)? { return }
     match n.op {
         "Identity" => { let v = b.value(n, 0)?; b.names.insert(n.outputs[0].clone(), v) },
         "Squeeze" | "Unsqueeze" => {
@@ -203,11 +217,35 @@ fn Builder.node(mut b: Builder, g: hemoglyph.onnx.Graph, i: u64) fails { Error }
         },
         "Transpose" => {
             let v = b.value(n, 0)?
-            if v.form == .Image || n.ints("perm") != [0, 2, 1] { fail unsupported(n.name, "this transpose order") }
+            if v.form == .Rows && n.ints("perm") == [0, 3, 1, 2] { b.names.insert(n.outputs[0].clone(), Value { id: v.id, form: .Image }); return }
+            if v.form == .Image || v.form == .Rows || n.ints("perm") != [0, 2, 1] { fail unsupported(n.name, "this transpose order") }
             b.names.insert(n.outputs[0].clone(), Value { id: v.id, form: if v.form == .Line { .Steps } else { .Line } })
         },
+        "Reshape" => {
+            let v = b.value(n, 0)?
+            let c = b.channels[v.id].to_i64()
+            if n.inputs.len() < 2 { fail unsupported(n.name, "too few inputs") }
+            let .Some(to) = b.sizes_of(g, n.inputs[1]) else { fail unsupported(n.name, "a shape that isn't known") }
+            if to.len() == 5 { b.attention(g, i, v, to)?; return }
+            let alone = to.len() > 0 && to[0] >= 0 && to[0] <= 1
+            let form: Form = if v.form == .Image && to.len() == 3 && alone && to[1] == c && to[2] == -1 { .Line }
+                else if v.form == .Steps && to.len() == 4 && alone && to[1] == 1 && to[2] == OPEN && to[3] == c { .Rows }
+                else { fail unsupported(n.name, "this change of shape") }
+            b.flat.push(v.id)
+            b.names.insert(n.outputs[0].clone(), Value { id: v.id, form })
+        },
         "Relu" => b.activate(n, 0, .Relu, 1, n.outputs[0])?,
-        "Sigmoid" => b.activate(n, 0, .Sigmoid, 1, n.outputs[0])?,
+        "Sigmoid" => {
+            if b.sole(g, n.outputs[0], "Mul") is .Some(m) {
+                let k = g.nodes[m]
+                if k.inputs.len() == 2 && other(b, k, n.outputs[0]) == .Some(b.root(n.inputs[0])) {
+                    b.done[m] = true
+                    b.activate(n, 0, .Swish, 2, k.outputs[0])?
+                    return
+                }
+            }
+            b.activate(n, 0, .Sigmoid, 1, n.outputs[0])?
+        },
         "Erf" => b.activate(n, 0, .Erf, 1, n.outputs[0])?,
         "HardSigmoid" => {
             let (alpha, beta) = (n.float("alpha", 0.2), n.float("beta", 0.5))
@@ -291,6 +329,7 @@ fn Builder.node(mut b: Builder, g: hemoglyph.onnx.Graph, i: u64) fails { Error }
         },
         "GlobalAveragePool" | "ReduceMean" => {
             let v = b.value(n, 0)?
+            if n.op == "ReduceMean" && v.form == .Steps && b.normalization(g, i, v) { return }
             if v.form != .Image || (n.op == "ReduceMean" && (n.ints("axes") != [2, 3] || n.int("keepdims", 1) != 1)) { fail unsupported(n.name, "a mean over these axes") }
             let _ = b.push(n, .Mean, [v.id], b.channels[v.id], .Image)
         },
@@ -382,6 +421,162 @@ priv fn Builder.gelu(mut b: Builder, g: hemoglyph.onnx.Graph, i: u64) -> Option<
     if other(b, g.nodes[m], g.nodes[a].outputs[0]) != .Some(b.root(n.inputs[0])) { return .None }
     for k in [e, a, m, h] { b.done[k] = true }
     .Some(h)
+}
+
+/// Works out nodes that only compute shapes. Returns whether this was one.
+priv fn Builder.shape_work(mut b: Builder, g: hemoglyph.onnx.Graph, n: hemoglyph.onnx.Node) -> bool fails { Error } {
+    if n.op == "Shape" {
+        let v = b.value(n, 0)?
+        let c = b.channels[v.id].to_i64()
+        b.sizes.insert(n.outputs[0].clone(), match v.form { .Image => [1, c, OPEN - 1, OPEN], .Line => [1, c, OPEN], .Steps => [1, OPEN, c], .Rows => [1, 1, OPEN, c] })
+        return true
+    }
+    let any = false
+    for name in n.inputs { if b.sizes.contains(name) { any = true } }
+    if !any || n.op == "Reshape" { return false }
+    let parts: Vec<Vec<i64>> = []
+    for name in n.inputs {
+        let .Some(p) = b.sizes_of(g, name) else { fail unsupported(n.name, "a shape that isn't known") }
+        parts.push(move p)
+    }
+    let out: Vec<i64> = []
+    match n.op {
+        "Identity" | "Squeeze" | "Unsqueeze" => out = parts[0].clone(),
+        "Concat" => for p in parts { for v in p { out.push(v) } },
+        "Slice" => {
+            let usual = parts.len() > 2 && parts[1].len() == 1 && parts[2].len() == 1 && (parts.len() < 4 || parts[3] == [0]) && (parts.len() < 5 || parts[4] == [1])
+            if !usual || parts[1][0] < 0 || parts[2][0] < parts[1][0] || parts[2][0].to_u64() > parts[0].len() { fail unsupported(n.name, "this part of a shape") }
+            for v in parts[0][parts[1][0].to_u64()..parts[2][0].to_u64()] { out.push(v) }
+        },
+        _ => fail unsupported(n.name, "${n.op} of a shape"),
+    }
+    b.sizes.insert(n.outputs[0].clone(), move out)
+    true
+}
+
+/// A shape worked out so far, or one that is stored in the model.
+priv fn Builder.sizes_of(b: Builder, g: hemoglyph.onnx.Graph, name: str) -> Option<Vec<i64>> {
+    if (try b.sizes.get(name)).ok() is .Some(v) { return .Some(v.clone()) }
+    let .Some(t) = b.constant(g, name) else { return .None }
+    let out: Vec<i64> = []
+    for v in t.data { if v.abs() > 16777216.0 || v != std.f32.floor(v) { return .None }; out.push(v.to_i64()) }
+    .Some(move out)
+}
+
+/// Recognises `(x - mean) / sqrt(variance + epsilon)` over the channels, starting at its first mean.
+priv fn Builder.normalization(mut b: Builder, g: hemoglyph.onnx.Graph, i: u64, v: Value) -> bool {
+    let n = g.nodes[i]
+    if n.ints("axes") != [-1] || n.int("keepdims", 1) != 1 { return false }
+    let .Some(s) = b.sole(g, n.outputs[0], "Sub") else { return false }
+    let less = g.nodes[s]
+    if less.inputs.len() != 2 || b.root(less.inputs[0]) != b.root(n.inputs[0]) || b.root(less.inputs[1]) != b.root(n.outputs[0]) { return false }
+    let users = b.users_of(less.outputs[0])
+    if users.len() != 2 || users[0] >= g.nodes.len() || g.nodes[users[0]].op != "Pow" || g.nodes[users[0]].inputs.len() != 2 || !near(b.number(g, g.nodes[users[0]].inputs[1]), 2.0) { return false }
+    let .Some(m) = b.sole(g, g.nodes[users[0]].outputs[0], "ReduceMean") else { return false }
+    if g.nodes[m].ints("axes") != [-1] || g.nodes[m].int("keepdims", 1) != 1 { return false }
+    let .Some(a) = b.sole(g, g.nodes[m].outputs[0], "Add") else { return false }
+    let .Some(epsilon) = b.number(g, other(b, g.nodes[a], g.nodes[m].outputs[0]) ?? "") else { return false }
+    let .Some(r) = b.sole(g, g.nodes[a].outputs[0], "Sqrt") else { return false }
+    let .Some(d) = b.sole(g, g.nodes[r].outputs[0], "Div") else { return false }
+    if d != users[1] || b.root(g.nodes[d].inputs[0]) != b.root(less.outputs[0]) || epsilon < 0.0 { return false }
+    let l = b.push(g.nodes[d], .Normalize, [v.id], b.channels[v.id], v.form)
+    b.layers[l].factor = epsilon
+    b.cover(g, [s, users[0], m, a, r, d], d)
+    true
+}
+
+/// Marks nodes as done, with the views of their results, except those of the last one.
+priv fn Builder.cover(mut b: Builder, g: hemoglyph.onnx.Graph, nodes: [u64], last: u64) {
+    for i in nodes { b.done[i] = true }
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if !is_view(n.op) || n.outputs.len() == 0 { continue }
+        let r = b.root(n.outputs[0])
+        for j in nodes { if j != last && g.nodes[j].outputs[0] == r { b.done[i] = true } }
+    }
+}
+
+/// The views between a computed value and `name`, in order. Identities are left out.
+priv fn Builder.path(b: Builder, g: hemoglyph.onnx.Graph, name: str) -> Vec<u64> {
+    let (at, out) = (name.clone(), Vec.new<u64>())
+    for _ in 0..g.nodes.len() {
+        if !b.roots.contains(at) { break }
+        for i in 0..g.nodes.len() {
+            if g.nodes[i].outputs.len() == 0 || g.nodes[i].outputs[0] != at { continue }
+            if g.nodes[i].op != "Identity" { out.push(i) }
+            at = g.nodes[i].inputs[0].clone()
+            break
+        }
+    }
+    out.reverse()
+    out
+}
+
+/// Recognises attention between the steps of a line, starting where queries, keys and values are split into heads.
+priv fn Builder.attention(mut b: Builder, g: hemoglyph.onnx.Graph, i: u64, v: Value, to: [i64]) fails { Error } {
+    let n = g.nodes[i]
+    let no = unsupported(n.name, "attention that is computed in another way")
+    let (heads, d) = (to[3], to[4])
+    if v.form != .Steps || to[0] != 0 || to[1] != -1 || to[2] != 3 || heads < 1 || d < 1 || 3 * heads * d != b.channels[v.id].to_i64() { fail no }
+    let parts = b.users_of(n.inputs[0])
+    if parts.len() != 3 { fail no }
+    // The nodes that take the queries, the keys and the values out.
+    let (take, split) = ([0u64, 0, 0], Vec.new<u64>())
+    for p in 0..3u64 {
+        if parts[p] >= g.nodes.len() || g.nodes[parts[p]].op != "Slice" { fail no }
+        let s = g.nodes[parts[p]]
+        let k = p.to_i64()
+        let range: Vec<Option<Vec<i64>>> = []
+        for j in 1..s.inputs.len() { range.push(b.sizes_of(g, s.inputs[j])) }
+        if range.len() != 4 || range[0] != .Some([k]) || range[1] != .Some([k + 1]) || range[2] != .Some([0]) || range[3] != .Some([1]) { fail no }
+        split = b.path(g, s.inputs[0])
+        if split.len() < 2 || split[split.len() - 2] != i || g.nodes[split[split.len() - 1]].ints("perm") != [2, 0, 3, 1, 4] { fail no }
+        take[p] = parts[p]
+    }
+    let .Some(scale) = b.sole(g, g.nodes[take[0]].outputs[0], "Mul") else { fail no }
+    let .Some(factor) = b.number(g, other(b, g.nodes[scale], g.nodes[take[0]].outputs[0]) ?? "") else { fail no }
+    let .Some(compare) = b.sole(g, g.nodes[scale].outputs[0], "MatMul") else { fail no }
+    let .Some(softmax) = b.sole(g, g.nodes[compare].outputs[0], "Softmax") else { fail no }
+    let .Some(gather) = b.sole(g, g.nodes[softmax].outputs[0], "MatMul") else { fail no }
+    let c = g.nodes[compare]
+    let w = g.nodes[gather]
+    let right = b.root(c.inputs[0]) == b.root(g.nodes[scale].outputs[0]) && b.root(c.inputs[1]) == b.root(g.nodes[take[1]].outputs[0]) && b.root(w.inputs[0]) == b.root(g.nodes[softmax].outputs[0]) && b.root(w.inputs[1]) == b.root(g.nodes[take[2]].outputs[0])
+    if !right || g.nodes[softmax].int("axis", 1) != 3 || b.path(g, w.inputs[0]).len() != 0 { fail no }
+    // The views in between: each part loses its first dimension, and the keys are turned.
+    let queries = if b.root(g.nodes[scale].inputs[0]) == b.root(g.nodes[take[0]].outputs[0]) { g.nodes[scale].inputs[0].clone() } else { g.nodes[scale].inputs[1].clone() }
+    let (q, k, values, same) = (b.path(g, queries), b.path(g, c.inputs[1]), b.path(g, w.inputs[1]), b.path(g, c.inputs[0]))
+    if q.len() != 1 || values.len() != 1 || k.len() != 2 || g.nodes[k[1]].ints("perm") != [0, 1, 3, 2] { fail no }
+    for s in [q[0], values[0], k[0]] { if g.nodes[s].op != "Squeeze" || g.nodes[s].ints("axes") != [0] { fail no } }
+    // The scaled queries may be given the shape they already have.
+    if same.len() > 1 { fail no }
+    if same.len() == 1 {
+        let asked = false
+        for j in 0..g.nodes.len() {
+            let s = g.nodes[j]
+            if s.op == "Shape" && g.nodes[same[0]].op == "Reshape" && s.outputs[0] == g.nodes[same[0]].inputs[1] && b.root(s.inputs[0]) == b.root(queries) && b.path(g, s.inputs[0]) == q { b.done[j] = true; asked = true }
+        }
+        if !asked { fail no }
+    }
+    let .Some(turn) = direct(g, w.outputs[0], "Transpose") else { fail no }
+    let .Some(join) = direct(g, g.nodes[turn].outputs[0], "Reshape") else { fail no }
+    if g.nodes[turn].ints("perm") != [0, 2, 1, 3] || b.sizes_of(g, g.nodes[join].inputs[1]) != .Some([0, -1, heads * d]) { fail no }
+    let l = b.push(g.nodes[join], .Attention, [v.id], (heads * d).to_u64(), .Steps)
+    b.layers[l].heads = heads.to_u64()
+    b.layers[l].factor = factor
+    b.cover(g, [take[0], take[1], take[2], scale, compare, softmax, gather], gather)
+    for j in [i, split[split.len() - 1], turn, join] { b.done[j] = true }
+}
+
+/// The node that takes `name` itself as its first input, if exactly one node uses it and it is an `op`.
+priv fn direct(g: hemoglyph.onnx.Graph, name: str, op: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..g.nodes.len() {
+        if !g.nodes[i].inputs.contains(name) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(i)
+    }
+    if found is .Some(i) { if g.nodes[i].op == op && g.nodes[i].inputs[0] == name { return .Some(i) } }
+    .None
 }
 
 /// Lets dense convolutions read joined images separately, where nothing else needs them joined.

@@ -4,22 +4,22 @@ namespace hemoglyph.cli
 const SAMPLE: str = "89504e470d0a1a0a0000000d4948445200000026000000160802000000232579540000020d49444154789ced95bfeb39711cc7cfe71fb0507244922bc795988c06dd95c58f81c98f848562a10c7665b6582d0cb729253258a54e91aee8eaa20c1291e3dc67f0ed3ee70edf89c9737abf9faff7fbfda8d7ebd99d8ce338e0b3faf9300ff8223f364b9aa6b3d9acd56a0541d06eb7974aa5cd66c35741106c369bfc76381c1a0c864c2623cc208ee34a89e6f3f91f831388244908822291c8783c3e1c0e04410483419bcdb65aad6e07d46a75a3d1b8ad0982301a8de974fa7abd724f743e9f310ccbe57242f30ee9f178a2d1a8d06159164551dee49193c9c46432bde6711c57a9541c0ec7e9747a8ca4284aa1500c0603d1351cc7552ad566b3e19124499acde6fff2689ad66ab5ed765be4ffcd72369b010060329944d38561f872b9f0c3a028cae7f3add7eb44222193c95ec4a45aad1a8d46b7dbfd343eb7fb2ccb8a4e300c23dc96cb6504419c4e673c1edfeff7cf78a7d3a95eaf2793c907355163fbfdfeebc66218763c1e97cb250441f178fc59575bad160882bbdd4e5aba8b8fcfe7f3fbfd4287655997cb158944a489ed743a4aa5b256ab3d44e6f379afd7fbb074875c2c16300ca7522992241986994ea7e170184190e5722945721c572a95d46af5683492be8ba268a1507888bcfb14e874ba6eb72b97cb0381805eaf0f85421a8da6d7eba954aa87032b168b168b25168b6db75b5189a6696912ff85e6fbf37a8f7edef4ee0b7d91c07bf40b7234825bfa3e77600000000049454e44ae426082"
 
 @derive(std.Json)
-priv struct Health { version: i64, ok: bool, program: str, models: str, threads: u64 }
+priv struct Health { version: i64, ok: bool, program: str, model: str, models: str, threads: u64 }
 
 /// `hemoglyph doctor`: loads the models and reads a built-in image.
-priv fn doctor(models: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    match try examine(models) {
+priv fn doctor(models: str, model: Model, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    match try examine(models, model) {
         .Err(p) => stop(p, json)?,
         .Ok(_) => {
-            let h = Health { version: FORMAT, ok: true, program: VERSION, models: models.clone(), threads: std.tasks.Tasks.width() }
-            std.sys.Stdio.write_out(if json { "${std.json.encode(h)}\n" } else { "ok: hemoglyph $VERSION reads correctly\nmodels: $models\nthreads: ${h.threads}\n" })?
+            let h = Health { version: FORMAT, ok: true, program: VERSION, model: model.name(), models: models.clone(), threads: std.tasks.Tasks.width() }
+            std.sys.Stdio.write_out(if json { "${std.json.encode(h)}\n" } else { "ok: hemoglyph $VERSION reads correctly\nmodel: ${h.model}\nmodels: $models\nthreads: ${h.threads}\n" })?
             0
         },
     }
 }
 
-priv fn examine(models: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
-    let o = load(models)?
+priv fn examine(models: str, model: Model) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let o = load(models, model)?
     let .Ok(bytes) = try std.enc.hex_decode_vec(SAMPLE) else { fail Problem { code: "self_test_failed", message: "the built-in image is damaged" } }
     match try o.read(bytes) {
         .Err(e) => { fail problem(e) },
