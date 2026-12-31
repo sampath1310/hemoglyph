@@ -1,0 +1,161 @@
+namespace hemoglyph.vision
+
+/// Weights for sampling between 4x4 pixels at each of 32x32 positions, out of 32768.
+pub struct Cubic { weights: Vec<i32> }
+
+pub fn Cubic.new() -> Cubic {
+    let line: Vec<f32> = []
+    for i in 0..32u64 {
+        let (x, a) = (i.to_f32() * 0.03125, -0.75f32)
+        let c0 = ((a * (x + 1.0) - 5.0 * a) * (x + 1.0) + 8.0 * a) * (x + 1.0) - 4.0 * a
+        let c1 = ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+        let c2 = ((a + 2.0) * (1.0 - x) - (a + 3.0)) * (1.0 - x) * (1.0 - x) + 1.0
+        line.push(c0)
+        line.push(c1)
+        line.push(c2)
+        line.push(1.0 - c0 - c1 - c2)
+    }
+    let out: Vec<i32> = []
+    for i in 0..32u64 {
+        for j in 0..32u64 {
+            let (first, sum) = (out.len(), 0i32)
+            for p in 0..4u64 {
+                for q in 0..4u64 {
+                    let v = std.num.clamp(std.f32.round_ties_even(line[i * 4 + p] * line[j * 4 + q] * 32768.0).to_i32(), -32768, 32767)
+                    out.push(v)
+                    sum += v
+                }
+            }
+            if sum != 32768 {
+                // Put the rounding error on the largest or smallest of the lower right four.
+                let (least, most) = (first + 10, first + 10)
+                for k in [10u64, 11, 14, 15] {
+                    if out[first + k] < out[least] { least = first + k } else if out[first + k] > out[most] { most = first + k }
+                }
+                let to = if sum < 32768 { most } else { least }
+                out[to] = out[to] - (sum - 32768)
+            }
+        }
+    }
+    Cubic { weights: out }
+}
+
+/// The 3x3 matrix that maps the corners of a `w` by `h` image onto `quad`.
+priv fn mapping(quad: [Corner; 4], w: u64, h: u64) -> [f64; 9] {
+    let (fw, fh) = (w.to_f32(), h.to_f32())
+    let to: [Corner; 4] = [Corner { x: 0.0, y: 0.0 }, Corner { x: fw, y: 0.0 }, Corner { x: fw, y: fh }, Corner { x: 0.0, y: fh }]
+    let a: Vec<f64> = Vec.filled(64, 0.0)
+    let b: Vec<f64> = Vec.filled(8, 0.0)
+    for i in 0..4u64 {
+        let (s, d, r, q) = (quad[i], to[i], i * 8, (i + 4) * 8)
+        a[r] = s.x.to_f64()
+        a[r + 1] = s.y.to_f64()
+        a[r + 2] = 1.0
+        a[r + 6] = (-s.x * d.x).to_f64()
+        a[r + 7] = (-s.y * d.x).to_f64()
+        a[q + 3] = s.x.to_f64()
+        a[q + 4] = s.y.to_f64()
+        a[q + 5] = 1.0
+        a[q + 6] = (-s.x * d.y).to_f64()
+        a[q + 7] = (-s.y * d.y).to_f64()
+        b[i] = d.x.to_f64()
+        b[i + 4] = d.y.to_f64()
+    }
+    // Gaussian elimination, taking the largest pivot in each column.
+    for i in 0..8u64 {
+        let k = i
+        for j in i + 1..8 { if a[j * 8 + i].abs() > a[k * 8 + i].abs() { k = j } }
+        if k != i {
+            for j in i..8 { a.swap(i * 8 + j, k * 8 + j) }
+            b.swap(i, k)
+        }
+        let d = -1.0 / a[i * 9]
+        for j in i + 1..8 {
+            let f = a[j * 8 + i] * d
+            for c in i + 1..8 { a[j * 8 + c] = a[j * 8 + c] + f * a[i * 8 + c] }
+            b[j] = b[j] + f * b[i]
+        }
+    }
+    for back in 0..8u64 {
+        let i = 7 - back
+        let s = b[i]
+        for k in i + 1..8 { s -= a[i * 8 + k] * b[k] }
+        b[i] = s / a[i * 9]
+    }
+    let m: [f64; 9] = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], 1.0]
+    // Its inverse maps output pixels back to the image.
+    let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6])
+    let d = if det != 0.0 { 1.0 / det } else { 0.0 }
+    [(m[4] * m[8] - m[5] * m[7]) * d, (m[2] * m[7] - m[1] * m[8]) * d, (m[1] * m[5] - m[2] * m[4]) * d,
+     (m[5] * m[6] - m[3] * m[8]) * d, (m[0] * m[8] - m[2] * m[6]) * d, (m[2] * m[3] - m[0] * m[5]) * d,
+     (m[3] * m[7] - m[4] * m[6]) * d, (m[1] * m[6] - m[0] * m[7]) * d, (m[0] * m[4] - m[1] * m[3]) * d]
+}
+
+priv fn fixed(v: f64) -> i64 { std.f64.round_ties_even(std.num.clamp(v, -2147483648.0, 2147483647.0)).to_i64() }
+
+/// Cuts the area inside `quad` out as a straight `w` by `h` image, with cubic interpolation, as
+/// `cv2.warpPerspective` does. Pixels beyond the edge repeat the edge.
+@overflow(wrap)
+pub fn Bgr.straighten(s: Bgr, table: Cubic, quad: [Corner; 4], w: u64, h: u64) -> Bgr requires w > 0 && h > 0 && s.w > 0 && s.h > 0 {
+    let m = mapping(quad, w, h)
+    let out: Vec<u8> = Vec.filled(w * h * 3, 0)
+    let px: [u8] = s.data
+    let line = s.w * 3
+    let (right, bottom) = (s.w.to_i64() - 1, s.h.to_i64() - 1)
+    // OpenCV works in blocks, which decides how its sums are rounded.
+    let bh = std.num.min(16, h)
+    let bw = std.num.min(1024 / bh, w)
+    for y in 0..h {
+        let fy = y.to_f64()
+        for x in 0..w {
+            let start = (x / bw * bw).to_f64()
+            let dx = (x % bw).to_f64()
+            let wt = (m[6] * start + m[7] * fy + m[8]) + m[6] * dx
+            let scale = if wt != 0.0 { 32.0 / wt } else { 0.0 }
+            let ix = fixed(((m[0] * start + m[1] * fy + m[2]) + m[0] * dx) * scale)
+            let iy = fixed(((m[3] * start + m[4] * fy + m[5]) + m[3] * dx) * scale)
+            let (sx, sy) = (std.num.clamp(ix >> 5, -32768, 32767) - 1, std.num.clamp(iy >> 5, -32768, 32767) - 1)
+            let at = ((iy & 31) * 32 + (ix & 31)).to_u64() * 16
+            let k = table.weights[at..at + 16]
+            let to = (y * w + x) * 3
+            let (b, g, r) = (16384i32, 16384i32, 16384i32)
+            if sx >= 0 && sy >= 0 && sx + 3 <= right && sy + 3 <= bottom {
+                for p in 0..4u64 {
+                    let from = (sy.to_u64() + p) * line + sx.to_u64() * 3
+                    let v = px[from..from + 12]
+                    let (k0, k1, k2, k3) = (k[p * 4], k[p * 4 + 1], k[p * 4 + 2], k[p * 4 + 3])
+                    b += v[0].to_i32() * k0 + v[3].to_i32() * k1 + v[6].to_i32() * k2 + v[9].to_i32() * k3
+                    g += v[1].to_i32() * k0 + v[4].to_i32() * k1 + v[7].to_i32() * k2 + v[10].to_i32() * k3
+                    r += v[2].to_i32() * k0 + v[5].to_i32() * k1 + v[8].to_i32() * k2 + v[11].to_i32() * k3
+                }
+            } else {
+                for p in 0..4u64 {
+                    let row = std.num.clamp(sy + p.to_i64(), 0, bottom).to_u64() * line
+                    for q in 0..4u64 {
+                        let from = row + std.num.clamp(sx + q.to_i64(), 0, right).to_u64() * 3
+                        let f = k[p * 4 + q]
+                        b += px[from].to_i32() * f
+                        g += px[from + 1].to_i32() * f
+                        r += px[from + 2].to_i32() * f
+                    }
+                }
+            }
+            out[to] = std.num.clamp(b >> 15, 0, 255).to_u8()
+            out[to + 1] = std.num.clamp(g >> 15, 0, 255).to_u8()
+            out[to + 2] = std.num.clamp(r >> 15, 0, 255).to_u8()
+        }
+    }
+    Bgr { w, h, data: out }
+}
+
+/// Turns the image a quarter to the left.
+pub fn Bgr.turn_left(s: Bgr) -> Bgr {
+    let out: Vec<u8> = Vec.filled(s.data.len(), 0)
+    for y in 0..s.h {
+        for x in 0..s.w {
+            let (from, to) = ((y * s.w + x) * 3, ((s.w - 1 - x) * s.h + y) * 3)
+            for c in 0..3u64 { out[to + c] = s.data[from + c] }
+        }
+    }
+    Bgr { w: s.h, h: s.w, data: out }
+}

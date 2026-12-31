@@ -1,0 +1,16 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/hemoglyph
+
+/models/
+/testdata/golden/
+/tools/baseline/.venv/
+__pycache__/
+/testdata/images/*.png
+/testdata/images/*.jpg

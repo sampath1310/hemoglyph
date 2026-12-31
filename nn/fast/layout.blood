@@ -1,0 +1,29 @@
+/// SIMD operations.
+///
+/// Images are channels-last: `[H, W, S]`, where `S` is the channel count rounded up to a multiple
+/// of 8, so every pixel is a whole number of SIMD vectors. The extra channels hold no meaning.
+namespace hemoglyph.nn.fast
+
+/// Channels rounded up to a whole number of 8-lane vectors.
+@inline(always)
+pub fn padded(c: u64) -> u64 { (c + 7) / 8 * 8 }
+
+/// Copies one `[C, H, W]` image into channels-last order.
+pub fn from_planar(x: [f32], c: u64, h: u64, w: u64) -> Vec<f32> {
+    let s = padded(c)
+    let out: Vec<f32> = Vec.filled(h * w * s, 0.0)
+    for ch in 0..c {
+        for p in 0..h * w { out[p * s + ch] = x[ch * h * w + p] }
+    }
+    out
+}
+
+/// Copies a channels-last image back to `[C, H, W]`.
+pub fn to_planar(x: [f32], c: u64, h: u64, w: u64) -> Vec<f32> {
+    let s = padded(c)
+    let out: Vec<f32> = Vec.filled(c * h * w, 0.0)
+    for ch in 0..c {
+        for p in 0..h * w { out[ch * h * w + p] = x[p * s + ch] }
+    }
+    out
+}

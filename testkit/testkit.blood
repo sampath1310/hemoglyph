@@ -1,0 +1,63 @@
+/// Reference tensors and comparisons for tests and benchmarks.
+namespace hemoglyph.testkit
+
+@derive(Eq, Show)
+pub struct BadTensor { pub what: str }
+
+/// Decodes a `.t32` file: `T32\0`, `u32` rank, `u32` dimensions, then `f32` values, little-endian.
+pub fn read_t32(bytes: [u8]) -> hemoglyph.nn.Tensor fails { BadTensor } {
+    if bytes.len() < 8 { fail BadTensor { what: "file is too short" } }
+    if bytes[0] != 'T' || bytes[1] != '3' || bytes[2] != '2' || bytes[3] != 0 {
+        fail BadTensor { what: "wrong magic bytes" }
+    }
+    let rank = u32_at(bytes, 4).to_u64()
+    if rank > 8 { fail BadTensor { what: "too many dimensions" } }
+    let start = 8 + rank * 4
+    if bytes.len() < start { fail BadTensor { what: "dimensions are cut short" } }
+    let dims: Vec<u64> = []
+    for i in 0..rank { dims.push(u32_at(bytes, 8 + i * 4).to_u64()) }
+    let .Some(n) = hemoglyph.nn.element_count(dims) else { fail BadTensor { what: "dimensions are too large" } }
+    let left = bytes.len() - start
+    if left % 4 != 0 || left / 4 != n { fail BadTensor { what: "data doesn't match the dimensions" } }
+    let data = Vec.with_capacity<f32>(n)
+    for i in 0..n { data.push(std.f32.from_bits(u32_at(bytes, start + i * 4))) }
+    hemoglyph.nn.Tensor { dims, data }
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+/// The largest absolute difference. Infinite if the lengths differ or a value is NaN.
+pub fn max_error(got: [f32], want: [f32]) -> f32 {
+    if got.len() != want.len() { return std.f32.INFINITY }
+    let worst: f32 = 0.0
+    for i in 0..got.len() {
+        let d = (got[i] - want[i]).abs()
+        if d.is_nan() { return std.f32.INFINITY }
+        if d > worst { worst = d }
+    }
+    worst
+}
+
+/// Whether every value is within `abs_tol + rel_tol * |want|`. False for NaN or different lengths.
+pub fn close(got: [f32], want: [f32], abs_tol: f32, rel_tol: f32) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if !((got[i] - want[i]).abs() <= abs_tol + rel_tol * want[i].abs()) { return false }
+    }
+    true
+}
+
+/// Repeatable values in -1..1.
+pub fn noise(n: u64, seed: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    let s = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(0x1234567)
+    for _ in 0..n {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        out.push(((s >> 40).to_f32() / 8388608.0) - 1.0)
+    }
+    out
+}

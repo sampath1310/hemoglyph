@@ -1,0 +1,40 @@
+/// Plain, readable operations. The fast versions are checked against these.
+namespace hemoglyph.nn.ref
+
+/// 2D convolution of `x` `[N, C, H, W]` with `w` `[O, C / groups, KH, KW]`.
+pub fn conv(x: hemoglyph.nn.Tensor, w: hemoglyph.nn.Tensor, bias: [f32], spec: hemoglyph.nn.ConvSpec) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    if x.dims.len() != 4 || w.dims.len() != 4 { fail hemoglyph.nn.ShapeError { what: "convolution needs 4 dimensions" } }
+    let (n, c, h, wd) = (x.dims[0], x.dims[1], x.dims[2], x.dims[3])
+    let (o, cg, kh, kw) = (w.dims[0], w.dims[1], w.dims[2], w.dims[3])
+    let g = spec.groups
+    if g == 0 || c != cg * g || o % g != 0 { fail hemoglyph.nn.ShapeError { what: "convolution channels don't match its weights" } }
+    if bias.len() != 0 && bias.len() != o { fail hemoglyph.nn.ShapeError { what: "convolution bias has the wrong length" } }
+    let .Some(oh) = hemoglyph.nn.conv_len(h, kh, spec.stride_h, spec.pad_top, spec.pad_bottom) else { fail hemoglyph.nn.ShapeError { what: "convolution kernel is taller than its input" } }
+    let .Some(ow) = hemoglyph.nn.conv_len(wd, kw, spec.stride_w, spec.pad_left, spec.pad_right) else { fail hemoglyph.nn.ShapeError { what: "convolution kernel is wider than its input" } }
+    let out = hemoglyph.nn.Tensor.zeros([n, o, oh, ow])?
+    let per_group = o / g
+    for b in 0..n {
+        for oc in 0..o {
+            let first = (oc / per_group) * cg
+            for y in 0..oh {
+                for xx in 0..ow {
+                    let sum: f32 = if bias.len() == 0 { 0.0 } else { bias[oc] }
+                    for ic in 0..cg {
+                        for ky in 0..kh {
+                            let sy = y * spec.stride_h + ky
+                            if sy < spec.pad_top || sy - spec.pad_top >= h { continue }
+                            for kx in 0..kw {
+                                let sx = xx * spec.stride_w + kx
+                                if sx < spec.pad_left || sx - spec.pad_left >= wd { continue }
+                                let v = x.data[((b * c + first + ic) * h + sy - spec.pad_top) * wd + sx - spec.pad_left]
+                                sum += v * w.data[((oc * cg + ic) * kh + ky) * kw + kx]
+                            }
+                        }
+                    }
+                    out.data[((b * o + oc) * oh + y) * ow + xx] = sum
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,311 @@
+namespace hemoglyph.nn.fast
+
+/// A convolution in which every output sees every input channel. Its input channels can come from
+/// several images of the same size, as if they had been joined first.
+pub struct Dense {
+    pub kh: u64
+    pub kw: u64
+    pub spec: hemoglyph.nn.ConvSpec
+    pub outputs: u64
+    /// Channels of each input image.
+    priv sources: Vec<u64>
+    /// Weights per output: all channels times the kernel size.
+    priv depth: u64
+    /// Panels of 16 outputs, then one of 8 if needed. Within a panel, by kernel row, input image,
+    /// kernel column and channel.
+    priv weights: Vec<f32>
+    priv bias: Vec<f32>
+}
+
+/// Rearranges `[O, C, KH, KW]` weights, where `C` is the sum of `sources`.
+pub fn Dense.new(w: [f32], bias: [f32], outputs: u64, sources: [u64], kh: u64, kw: u64, spec: hemoglyph.nn.ConvSpec) -> Dense fails { hemoglyph.nn.ShapeError } {
+    let inputs: u64 = 0
+    for c in sources { inputs += c }
+    let depth = inputs * kh * kw
+    if depth == 0 || w.len() != outputs * depth || spec.groups != 1 || (bias.len() != 0 && bias.len() != outputs) { fail hemoglyph.nn.ShapeError { what: "convolution weights have the wrong size" } }
+    let s = padded(outputs)
+    let packed: Vec<f32> = Vec.filled(s * depth, 0.0)
+    for o in 0..outputs {
+        let panel = o / 16 * 16
+        let wide = std.num.min(s - panel, 16)
+        let (at, i) = (panel * depth + o % 16, 0u64)
+        for ky in 0..kh {
+            let first: u64 = 0
+            for c in sources {
+                for kx in 0..kw {
+                    for ch in first..first + c { packed[at + i * wide] = w[((o * inputs + ch) * kh + ky) * kw + kx]; i += 1 }
+                }
+                first += c
+            }
+        }
+    }
+    let b: Vec<f32> = Vec.filled(s, 0.0)
+    for o in 0..bias.len() { b[o] = bias[o] }
+    Dense { kh, kw, spec, outputs, sources: sources.to_vec(), depth, weights: packed, bias: b }
+}
+
+/// Starts an output row by setting every pixel to the bias.
+pub fn Dense.start(d: Dense, mut y: [f32]) {
+    let s = d.bias.len()
+    for p in 0..y.len() / s { copy(d.bias, mut y[p * s..(p + 1) * s]) }
+}
+
+/// Adds what input image `source` contributes to output row `row`. `x` is the whole image, with
+/// pixels `gap` values apart.
+pub fn Dense.accumulate(d: Dense, x: [f32], source: u64, gap: u64, h: u64, w: u64, row: u64, mut y: [f32]) {
+    let (c, sp, ys) = (d.sources[source], d.spec, d.bias.len())
+    let ow = y.len() / ys
+    let before: u64 = 0
+    for i in 0..source { before += d.sources[i] }
+    let all = d.depth / (d.kh * d.kw)
+    let top = row * sp.stride_h
+    let right = if w + sp.pad_left >= d.kw { std.num.min((w + sp.pad_left - d.kw) / sp.stride_w + 1, ow) } else { 0 }
+    let left = std.num.min((sp.pad_left + sp.stride_w - 1) / sp.stride_w, right)
+    let step = sp.stride_w * gap
+    for ky in 0..d.kh {
+        if top + ky < sp.pad_top || top + ky - sp.pad_top >= h { continue }
+        let line = (top + ky - sp.pad_top) * w
+        // Where this row of the kernel starts within each output's weights.
+        let first = (ky * all + before) * d.kw
+        for q in 0..left { d.edge(x, c, gap, line, w, first, q, mut y[q * ys..(q + 1) * ys]) }
+        for q in right..ow { d.edge(x, c, gap, line, w, first, q, mut y[q * ys..(q + 1) * ys]) }
+        // Without gaps, a row of the kernel covers one unbroken run of values.
+        let (runs, len) = if gap == c { (1u64, d.kw * c) } else { (d.kw, c) }
+        for run in 0..runs {
+            let from = (line + left * sp.stride_w - sp.pad_left + run) * gap
+            let o: u64 = 0
+            while o < ys {
+                let wide = std.num.min(ys - o, 16)
+                let wt = d.weights[o * d.depth + (first + run * len) * wide..o * d.depth + (first + (run + 1) * len) * wide]
+                let q = left
+                let tile: u64 = if wide == 16 { 6 } else { 12 }
+                while q + tile <= right {
+                    let at = from + (q - left) * step
+                    let xt = x[at..at + (tile - 1) * step + len]
+                    let out = q * ys + o
+                    if wide == 16 { add_6x16(xt, step, len, wt, ys, mut y[out..out + 5 * ys + 16]) }
+                    else { add_12x8(xt, step, len, wt, ys, mut y[out..out + 11 * ys + 8]) }
+                    q += tile
+                }
+                while q < right {
+                    let at = from + (q - left) * step
+                    add_1(x[at..at + len], wt, mut y[q * ys + o..q * ys + o + wide])
+                    q += 1
+                }
+                o += wide
+            }
+        }
+    }
+}
+
+/// One kernel row for an output pixel whose window crosses the left or right edge.
+priv fn Dense.edge(d: Dense, x: [f32], c: u64, gap: u64, line: u64, w: u64, first: u64, q: u64, mut y: [f32]) {
+    let (sp, ys) = (d.spec, y.len())
+    for kx in 0..d.kw {
+        let sx = q * sp.stride_w + kx
+        if sx < sp.pad_left || sx - sp.pad_left >= w { continue }
+        let at = (line + sx - sp.pad_left) * gap
+        let o: u64 = 0
+        while o < ys {
+            let wide = std.num.min(ys - o, 16)
+            let from = o * d.depth + (first + kx * c) * wide
+            add_1(x[at..at + c], d.weights[from..from + c * wide], mut y[o..o + wide])
+            o += wide
+        }
+    }
+}
+
+/// Adds the products of one run of inputs to 8 or 16 outputs of one pixel.
+@overflow(wrap)
+priv fn add_1(x: [f32], w: [f32], mut y: [f32]) {
+    let (wide, v) = (y.len(), 0u64)
+    while v < wide {
+        let a = std.simd.f32x8.load_slice(y, v)
+        for i in 0..x.len() { a = std.simd.f32x8.splat(x[i]).fma(std.simd.f32x8.load_slice(w, i * wide + v), a) }
+        std.simd.f32x8.store_slice(a, mut y, v)
+        v += 8
+    }
+}
+
+/// Adds the products of one run of `len` inputs to 16 outputs of 6 pixels.
+@overflow(wrap)
+priv fn add_6x16(x: [f32], step: u64, len: u64, w: [f32], ys: u64, mut y: [f32]) {
+    let x0 = x[0 * step..0 * step + len]
+    let x1 = x[1 * step..1 * step + len]
+    let x2 = x[2 * step..2 * step + len]
+    let x3 = x[3 * step..3 * step + len]
+    let x4 = x[4 * step..4 * step + len]
+    let x5 = x[5 * step..5 * step + len]
+    let a0_0 = std.simd.f32x8.load_slice(y, 0)
+    let a0_1 = std.simd.f32x8.load_slice(y, 0 + 8)
+    let a1_0 = std.simd.f32x8.load_slice(y, 1 * ys)
+    let a1_1 = std.simd.f32x8.load_slice(y, 1 * ys + 8)
+    let a2_0 = std.simd.f32x8.load_slice(y, 2 * ys)
+    let a2_1 = std.simd.f32x8.load_slice(y, 2 * ys + 8)
+    let a3_0 = std.simd.f32x8.load_slice(y, 3 * ys)
+    let a3_1 = std.simd.f32x8.load_slice(y, 3 * ys + 8)
+    let a4_0 = std.simd.f32x8.load_slice(y, 4 * ys)
+    let a4_1 = std.simd.f32x8.load_slice(y, 4 * ys + 8)
+    let a5_0 = std.simd.f32x8.load_slice(y, 5 * ys)
+    let a5_1 = std.simd.f32x8.load_slice(y, 5 * ys + 8)
+    let wt = w[0..len * 16]
+    for i in 0..len {
+        let w0 = std.simd.f32x8.load_slice(wt, i * 16)
+        let w1 = std.simd.f32x8.load_slice(wt, i * 16 + 8)
+        let v0 = std.simd.f32x8.splat(x0[i])
+        a0_0 = v0.fma(w0, a0_0)
+        a0_1 = v0.fma(w1, a0_1)
+        let v1 = std.simd.f32x8.splat(x1[i])
+        a1_0 = v1.fma(w0, a1_0)
+        a1_1 = v1.fma(w1, a1_1)
+        let v2 = std.simd.f32x8.splat(x2[i])
+        a2_0 = v2.fma(w0, a2_0)
+        a2_1 = v2.fma(w1, a2_1)
+        let v3 = std.simd.f32x8.splat(x3[i])
+        a3_0 = v3.fma(w0, a3_0)
+        a3_1 = v3.fma(w1, a3_1)
+        let v4 = std.simd.f32x8.splat(x4[i])
+        a4_0 = v4.fma(w0, a4_0)
+        a4_1 = v4.fma(w1, a4_1)
+        let v5 = std.simd.f32x8.splat(x5[i])
+        a5_0 = v5.fma(w0, a5_0)
+        a5_1 = v5.fma(w1, a5_1)
+    }
+    std.simd.f32x8.store_slice(a0_0, mut y, 0)
+    std.simd.f32x8.store_slice(a0_1, mut y, 0 + 8)
+    std.simd.f32x8.store_slice(a1_0, mut y, 1 * ys)
+    std.simd.f32x8.store_slice(a1_1, mut y, 1 * ys + 8)
+    std.simd.f32x8.store_slice(a2_0, mut y, 2 * ys)
+    std.simd.f32x8.store_slice(a2_1, mut y, 2 * ys + 8)
+    std.simd.f32x8.store_slice(a3_0, mut y, 3 * ys)
+    std.simd.f32x8.store_slice(a3_1, mut y, 3 * ys + 8)
+    std.simd.f32x8.store_slice(a4_0, mut y, 4 * ys)
+    std.simd.f32x8.store_slice(a4_1, mut y, 4 * ys + 8)
+    std.simd.f32x8.store_slice(a5_0, mut y, 5 * ys)
+    std.simd.f32x8.store_slice(a5_1, mut y, 5 * ys + 8)
+}
+
+/// Adds the products of one run of `len` inputs to 8 outputs of 12 pixels.
+@overflow(wrap)
+priv fn add_12x8(x: [f32], step: u64, len: u64, w: [f32], ys: u64, mut y: [f32]) {
+    let x0 = x[0 * step..0 * step + len]
+    let x1 = x[1 * step..1 * step + len]
+    let x2 = x[2 * step..2 * step + len]
+    let x3 = x[3 * step..3 * step + len]
+    let x4 = x[4 * step..4 * step + len]
+    let x5 = x[5 * step..5 * step + len]
+    let x6 = x[6 * step..6 * step + len]
+    let x7 = x[7 * step..7 * step + len]
+    let x8 = x[8 * step..8 * step + len]
+    let x9 = x[9 * step..9 * step + len]
+    let x10 = x[10 * step..10 * step + len]
+    let x11 = x[11 * step..11 * step + len]
+    let a0_0 = std.simd.f32x8.load_slice(y, 0)
+    let a1_0 = std.simd.f32x8.load_slice(y, 1 * ys)
+    let a2_0 = std.simd.f32x8.load_slice(y, 2 * ys)
+    let a3_0 = std.simd.f32x8.load_slice(y, 3 * ys)
+    let a4_0 = std.simd.f32x8.load_slice(y, 4 * ys)
+    let a5_0 = std.simd.f32x8.load_slice(y, 5 * ys)
+    let a6_0 = std.simd.f32x8.load_slice(y, 6 * ys)
+    let a7_0 = std.simd.f32x8.load_slice(y, 7 * ys)
+    let a8_0 = std.simd.f32x8.load_slice(y, 8 * ys)
+    let a9_0 = std.simd.f32x8.load_slice(y, 9 * ys)
+    let a10_0 = std.simd.f32x8.load_slice(y, 10 * ys)
+    let a11_0 = std.simd.f32x8.load_slice(y, 11 * ys)
+    let wt = w[0..len * 8]
+    for i in 0..len {
+        let w0 = std.simd.f32x8.load_slice(wt, i * 8)
+        let v0 = std.simd.f32x8.splat(x0[i])
+        a0_0 = v0.fma(w0, a0_0)
+        let v1 = std.simd.f32x8.splat(x1[i])
+        a1_0 = v1.fma(w0, a1_0)
+        let v2 = std.simd.f32x8.splat(x2[i])
+        a2_0 = v2.fma(w0, a2_0)
+        let v3 = std.simd.f32x8.splat(x3[i])
+        a3_0 = v3.fma(w0, a3_0)
+        let v4 = std.simd.f32x8.splat(x4[i])
+        a4_0 = v4.fma(w0, a4_0)
+        let v5 = std.simd.f32x8.splat(x5[i])
+        a5_0 = v5.fma(w0, a5_0)
+        let v6 = std.simd.f32x8.splat(x6[i])
+        a6_0 = v6.fma(w0, a6_0)
+        let v7 = std.simd.f32x8.splat(x7[i])
+        a7_0 = v7.fma(w0, a7_0)
+        let v8 = std.simd.f32x8.splat(x8[i])
+        a8_0 = v8.fma(w0, a8_0)
+        let v9 = std.simd.f32x8.splat(x9[i])
+        a9_0 = v9.fma(w0, a9_0)
+        let v10 = std.simd.f32x8.splat(x10[i])
+        a10_0 = v10.fma(w0, a10_0)
+        let v11 = std.simd.f32x8.splat(x11[i])
+        a11_0 = v11.fma(w0, a11_0)
+    }
+    std.simd.f32x8.store_slice(a0_0, mut y, 0)
+    std.simd.f32x8.store_slice(a1_0, mut y, 1 * ys)
+    std.simd.f32x8.store_slice(a2_0, mut y, 2 * ys)
+    std.simd.f32x8.store_slice(a3_0, mut y, 3 * ys)
+    std.simd.f32x8.store_slice(a4_0, mut y, 4 * ys)
+    std.simd.f32x8.store_slice(a5_0, mut y, 5 * ys)
+    std.simd.f32x8.store_slice(a6_0, mut y, 6 * ys)
+    std.simd.f32x8.store_slice(a7_0, mut y, 7 * ys)
+    std.simd.f32x8.store_slice(a8_0, mut y, 8 * ys)
+    std.simd.f32x8.store_slice(a9_0, mut y, 9 * ys)
+    std.simd.f32x8.store_slice(a10_0, mut y, 10 * ys)
+    std.simd.f32x8.store_slice(a11_0, mut y, 11 * ys)
+}
+
+priv fn finish(p: Pointwise, x: [f32], act: Act, mut y: [f32]) {
+    p.run(x, mut y)
+    act.apply(mut y)
+}
+
+priv fn copy(x: [f32], mut y: [f32]) { let _ = y.copy_from(x) }
+
+/// A transposed convolution whose stride equals its kernel size, so outputs never overlap.
+pub struct Enlarging {
+    pub kh: u64
+    pub kw: u64
+    /// Distance between output pixels.
+    pub ys: u64
+    priv outputs: u64
+    priv inner: Pointwise
+}
+
+/// Rearranges `[C, O, KH, KW]` weights. With one output channel, pixels are stored without gaps.
+pub fn Enlarging.new(w: [f32], bias: [f32], outputs: u64, inputs: u64, kh: u64, kw: u64, tight: bool) -> Enlarging fails { hemoglyph.nn.ShapeError } {
+    let k = kh * kw
+    if w.len() != inputs * outputs * k || k == 0 || (bias.len() != 0 && bias.len() != outputs) { fail hemoglyph.nn.ShapeError { what: "transposed convolution weights have the wrong size" } }
+    let ys = if tight { outputs } else { padded(outputs) }
+    let g: Vec<f32> = Vec.filled(k * ys * inputs, 0.0)
+    let b: Vec<f32> = Vec.filled(k * ys, 0.0)
+    for o in 0..outputs {
+        for i in 0..k {
+            for c in 0..inputs { g[(i * ys + o) * inputs + c] = w[(c * outputs + o) * k + i] }
+            if bias.len() != 0 { b[i * ys + o] = bias[o] }
+        }
+    }
+    Enlarging { kh, kw, ys, outputs, inner: Pointwise.new(g, b, k * ys, inputs)? }
+}
+
+/// Fills the output rows that come from whole input rows of `w` pixels, starting at input row `row`.
+pub fn Enlarging.run(e: Enlarging, x: [f32], w: u64, row: u64, act: Act, mut y: [f32]) {
+    let xs = padded(e.inner.inputs)
+    let n = padded(e.inner.outputs)
+    let across = e.kw * e.ys
+    let line = w * across
+    let block: u64 = 24
+    let got: Vec<f32> = Vec.filled(block * n, 0.0)
+    for r in 0..y.len() / (line * e.kh) {
+        let at: u64 = 0
+        while at < w {
+            let count = std.num.min(block, w - at)
+            let from = ((row + r) * w + at) * xs
+            finish(e.inner, x[from..from + count * xs], act, mut got[0..count * n])
+            for ky in 0..e.kh {
+                let out = (r * e.kh + ky) * line + at * across
+                for p in 0..count { copy(got[p * n + ky * across..p * n + (ky + 1) * across], mut y[out + p * across..out + (p + 1) * across]) }
+            }
+            at += count
+        }
+    }
+}

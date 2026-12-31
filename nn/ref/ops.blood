@@ -1,0 +1,221 @@
+namespace hemoglyph.nn.ref
+
+priv fn bad(what: str) -> hemoglyph.nn.ShapeError { hemoglyph.nn.ShapeError { what: what.clone() } }
+
+/// Applies `f` to every value.
+pub fn map(x: hemoglyph.nn.Tensor, f: f32 -> f32) -> hemoglyph.nn.Tensor {
+    let out = x.clone()
+    for i in 0..out.data.len() { out.data[i] = f(out.data[i]) }
+    out
+}
+
+/// Applies `f` to pairs of values, repeating dimensions of length 1 as ONNX does.
+pub fn zip(a: hemoglyph.nn.Tensor, b: hemoglyph.nn.Tensor, f: (f32, f32) -> f32) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    let rank = std.num.max(a.dims.len(), b.dims.len())
+    let (da, db) = (widen(a.dims, rank), widen(b.dims, rank))
+    let dims: Vec<u64> = []
+    for i in 0..rank {
+        if da[i] != db[i] && da[i] != 1 && db[i] != 1 { fail bad("shapes can't be combined") }
+        dims.push(if da[i] == 1 { db[i] } else { da[i] })
+    }
+    let out = hemoglyph.nn.Tensor.zeros(move dims)?
+    for i in 0..out.data.len() {
+        let (rest, ia, ib, sa, sb) = (i, 0u64, 0u64, 1u64, 1u64)
+        for back in 0..rank {
+            let d = rank - 1 - back
+            let at = rest % out.dims[d]
+            rest = rest / out.dims[d]
+            if da[d] != 1 { ia += at * sa }
+            if db[d] != 1 { ib += at * sb }
+            sa *= da[d]
+            sb *= db[d]
+        }
+        out.data[i] = f(a.data[ia], b.data[ib])
+    }
+    out
+}
+
+priv fn widen(dims: [u64], rank: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(rank - dims.len(), 1)
+    for d in dims { out.push(d) }
+    out
+}
+
+/// The mean over height and width, keeping both as length 1.
+pub fn mean_hw(x: hemoglyph.nn.Tensor) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    if x.dims.len() != 4 { fail bad("mean over height and width needs 4 dimensions") }
+    let n = x.dims[2] * x.dims[3]
+    let out = hemoglyph.nn.Tensor.zeros([x.dims[0], x.dims[1], 1, 1])?
+    for i in 0..out.data.len() {
+        let sum: f64 = 0.0
+        for p in 0..n { sum += x.data[i * n + p].to_f64() }
+        out.data[i] = (sum / n.to_f64()).to_f32()
+    }
+    out
+}
+
+/// Max or average pooling. Padding never counts towards the result.
+pub fn pool(x: hemoglyph.nn.Tensor, kh: u64, kw: u64, spec: hemoglyph.nn.ConvSpec, average: bool) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    if x.dims.len() != 4 { fail bad("pooling needs 4 dimensions") }
+    let (h, w) = (x.dims[2], x.dims[3])
+    let .Some(oh) = hemoglyph.nn.conv_len(h, kh, spec.stride_h, spec.pad_top, spec.pad_bottom) else { fail bad("pooling window is taller than its input") }
+    let .Some(ow) = hemoglyph.nn.conv_len(w, kw, spec.stride_w, spec.pad_left, spec.pad_right) else { fail bad("pooling window is wider than its input") }
+    let out = hemoglyph.nn.Tensor.zeros([x.dims[0], x.dims[1], oh, ow])?
+    for c in 0..x.dims[0] * x.dims[1] {
+        for r in 0..oh {
+            for q in 0..ow {
+                let (sum, top, count) = (0.0f32, 0.0f32, 0u64)
+                for ky in 0..kh {
+                    let sy = r * spec.stride_h + ky
+                    if sy < spec.pad_top || sy - spec.pad_top >= h { continue }
+                    for kx in 0..kw {
+                        let sx = q * spec.stride_w + kx
+                        if sx < spec.pad_left || sx - spec.pad_left >= w { continue }
+                        let v = x.data[(c * h + sy - spec.pad_top) * w + sx - spec.pad_left]
+                        if count == 0 || v > top { top = v }
+                        sum += v
+                        count += 1
+                    }
+                }
+                out.data[(c * oh + r) * ow + q] = if average { sum / count.to_f32() } else { top }
+            }
+        }
+    }
+    out
+}
+
+/// Repeats every pixel `sh` times down and `sw` times across.
+pub fn enlarge(x: hemoglyph.nn.Tensor, sh: u64, sw: u64) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    if x.dims.len() != 4 { fail bad("resizing needs 4 dimensions") }
+    let (h, w) = (x.dims[2], x.dims[3])
+    let out = hemoglyph.nn.Tensor.zeros([x.dims[0], x.dims[1], h * sh, w * sw])?
+    for c in 0..x.dims[0] * x.dims[1] {
+        for r in 0..h * sh {
+            for q in 0..w * sw { out.data[(c * h * sh + r) * w * sw + q] = x.data[(c * h + r / sh) * w + q / sw] }
+        }
+    }
+    out
+}
+
+/// Joins tensors along `axis`.
+pub fn concat(xs: [hemoglyph.nn.Tensor], axis: u64) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    if xs.len() == 0 || axis >= xs[0].dims.len() { fail bad("nothing to join") }
+    let dims = xs[0].dims.clone()
+    let (outer, inner) = (1u64, 1u64)
+    for i in 0..axis { outer *= dims[i] }
+    for i in axis + 1..dims.len() { inner *= dims[i] }
+    dims[axis] = 0
+    for x in xs {
+        if x.dims.len() != dims.len() { fail bad("joined tensors have different ranks") }
+        for i in 0..dims.len() { if i != axis && x.dims[i] != dims[i] { fail bad("joined tensors have different shapes") } }
+        dims[axis] = dims[axis] + x.dims[axis]
+    }
+    let out: Vec<f32> = []
+    for o in 0..outer {
+        for x in xs {
+            let n = x.dims[axis] * inner
+            for v in x.data[o * n..(o + 1) * n] { out.push(v) }
+        }
+    }
+    hemoglyph.nn.Tensor.new(move dims, move out)?
+}
+
+/// Transposed convolution of `x` with `w` `[C, O, KH, KW]`, without padding.
+pub fn conv_transpose(x: hemoglyph.nn.Tensor, w: hemoglyph.nn.Tensor, sh: u64, sw: u64) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    if x.dims.len() != 4 || w.dims.len() != 4 || x.dims[1] != w.dims[0] || x.dims[2] == 0 || x.dims[3] == 0 { fail bad("transposed convolution shapes don't match") }
+    let (c, h, wd) = (x.dims[1], x.dims[2], x.dims[3])
+    let (o, kh, kw) = (w.dims[1], w.dims[2], w.dims[3])
+    let (oh, ow) = ((h - 1) * sh + kh, (wd - 1) * sw + kw)
+    let out = hemoglyph.nn.Tensor.zeros([x.dims[0], o, oh, ow])?
+    for n in 0..x.dims[0] {
+        for ic in 0..c {
+            for r in 0..h {
+                for q in 0..wd {
+                    let v = x.data[((n * c + ic) * h + r) * wd + q]
+                    for oc in 0..o {
+                        for ky in 0..kh {
+                            for kx in 0..kw {
+                                let at = ((n * o + oc) * oh + r * sh + ky) * ow + q * sw + kx
+                                out.data[at] = out.data[at] + v * w.data[((ic * o + oc) * kh + ky) * kw + kx]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Normalises each channel (dimension 1) with fixed statistics.
+pub fn batch_norm(x: hemoglyph.nn.Tensor, scale: [f32], bias: [f32], mean: [f32], variance: [f32], epsilon: f32) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    if x.dims.len() < 2 || scale.len() != x.dims[1] || bias.len() != x.dims[1] || mean.len() != x.dims[1] || variance.len() != x.dims[1] { fail bad("normalisation has the wrong number of channels") }
+    let c = x.dims[1]
+    let inner: u64 = 1
+    for i in 2..x.dims.len() { inner *= x.dims[i] }
+    let out = x.clone()
+    for i in 0..out.data.len() {
+        let ch = i / inner % c
+        out.data[i] = (x.data[i] - mean[ch]) * scale[ch] / std.f32.sqrt(variance[ch] + epsilon) + bias[ch]
+    }
+    out
+}
+
+/// Reorders dimensions: output dimension `i` is input dimension `perm[i]`.
+pub fn transpose(x: hemoglyph.nn.Tensor, perm: [u64]) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    let rank = x.dims.len()
+    if perm.len() != rank { fail bad("transpose order has the wrong length") }
+    let dims: Vec<u64> = []
+    for p in perm {
+        if p >= rank { fail bad("transpose order names a missing dimension") }
+        dims.push(x.dims[p])
+    }
+    let steps: Vec<u64> = Vec.filled(rank, 1)
+    for back in 1..rank { steps[rank - 1 - back] = steps[rank - back] * x.dims[rank - back] }
+    let out = hemoglyph.nn.Tensor.zeros(move dims)?
+    if out.data.len() != x.data.len() { fail bad("transpose order repeats a dimension") }
+    for i in 0..out.data.len() {
+        let (rest, from) = (i, 0u64)
+        for back in 0..rank {
+            let d = rank - 1 - back
+            from += rest % out.dims[d] * steps[perm[d]]
+            rest = rest / out.dims[d]
+        }
+        out.data[i] = x.data[from]
+    }
+    out
+}
+
+/// Multiplies the last two dimensions of `x` by the matrix `w`.
+pub fn matmul(x: hemoglyph.nn.Tensor, w: hemoglyph.nn.Tensor) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    let rank = x.dims.len()
+    if rank < 2 || w.dims.len() != 2 || x.dims[rank - 1] != w.dims[0] || w.dims[0] == 0 { fail bad("matrix sizes don't match") }
+    let (inner, cols) = (w.dims[0], w.dims[1])
+    let dims = x.dims.clone()
+    dims[rank - 1] = cols
+    let out = hemoglyph.nn.Tensor.zeros(move dims)?
+    for r in 0..x.data.len() / inner {
+        for c in 0..cols {
+            let sum: f32 = 0.0
+            for i in 0..inner { sum += x.data[r * inner + i] * w.data[i * cols + c] }
+            out.data[r * cols + c] = sum
+        }
+    }
+    out
+}
+
+/// Softmax over the last dimension.
+pub fn softmax(x: hemoglyph.nn.Tensor) -> hemoglyph.nn.Tensor fails { hemoglyph.nn.ShapeError } {
+    let rank = x.dims.len()
+    if rank == 0 || x.dims[rank - 1] == 0 { fail bad("softmax needs values") }
+    let n = x.dims[rank - 1]
+    let out = x.clone()
+    for r in 0..x.data.len() / n {
+        let top = x.data[r * n]
+        for i in 0..n { top = std.f32.max(top, x.data[r * n + i]) }
+        let sum: f64 = 0.0
+        for i in 0..n { sum += std.f64.exp((x.data[r * n + i] - top).to_f64()) }
+        for i in 0..n { out.data[r * n + i] = (std.f64.exp((x.data[r * n + i] - top).to_f64()) / sum).to_f32() }
+    }
+    out
+}

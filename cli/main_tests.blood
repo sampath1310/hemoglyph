@@ -1,0 +1,23 @@
+namespace hemoglyph.cli
+
+test "arguments" {
+    assert request(["read", "a.png", "--json", "b.png"])? == Request { task: .Read { images: ["a.png", "b.png"] }, json: true, models: .None }
+    assert request(["read", "--models", "m", "--", "--json"])? == Request { task: .Read { images: ["--json"] }, json: false, models: .Some("m") }
+    assert request(["doctor", "--json"])? == Request { task: .Doctor, json: true, models: .None }
+    assert request(["mcp", "--allow", "a", "--allow", "b"])? == Request { task: .Serve { allowed: ["a", "b"] }, json: false, models: .None }
+    let mistakes: Vec<Vec<str>> = [["read", "--models"], ["read"], ["write"], ["mcp"], ["mcp", "--allow"], ["mcp", "--allow", "a", "b"], ["mcp", "--allow", "a", "--json"], ["doctor", "x"], ["read", "x", "--allow", "a"]]
+    for wrong in mistakes {
+        assert (try request(wrong)).ok() is .None
+    }
+    assert (try request([])).ok() is .None
+}
+
+test "JSON survives quotes, backslashes and other scripts" {
+    let place = hemoglyph.reading.Box { corners: [hemoglyph.vision.Point { x: 1, y: 2 }; 4], score: 1.0 }
+    let text = "\"a\\b\"\t読む"
+    let page = hemoglyph.Page { width: 3, height: 4, lines: [hemoglyph.reading.Line { text: text.clone(), score: 0.5, place }] }
+    let back = std.json.decode<Good>(std.json.encode(good("C:\\x.png", page)))?
+    assert back.image == "C:\\x.png" && back.ok && back.width == 3 && back.height == 4
+    assert back.lines[0].text == text
+    assert back.lines[0].box == [[1, 2], [1, 2], [1, 2], [1, 2]]
+}

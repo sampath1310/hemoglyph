@@ -1,0 +1,23 @@
+stage:   7.4
+title:   ONNX Runtime models alone, same session
+date:    2026-12-30 21:27:14
+commit:  1692a5a + local changes
+command: tools/baseline/.venv/Scripts/python.exe tools/baseline/measure_models.py 1 6 10
+exit:    0
+seconds: 17.25
+---
+model det 1 736 1280 threads=1 best=105.687 median=110.692
+model det 1 416 800 threads=1 best=32.959 median=35.288
+model rec 1 48 320 threads=1 best=3.585 median=3.898
+model rec 1 48 640 threads=1 best=7.188 median=7.937
+model rec 6 48 320 threads=1 best=23.206 median=24.800
+model det 1 736 1280 threads=6 best=42.149 median=46.449
+model det 1 416 800 threads=6 best=11.116 median=12.044
+model rec 1 48 320 threads=6 best=1.212 median=1.581
+model rec 1 48 640 threads=6 best=2.159 median=2.536
+model rec 6 48 320 threads=6 best=5.860 median=6.760
+model det 1 736 1280 threads=10 best=41.699 median=44.437
+model det 1 416 800 threads=10 best=10.660 median=12.183
+model rec 1 48 320 threads=10 best=1.370 median=1.654
+model rec 1 48 640 threads=10 best=2.265 median=2.665
+model rec 6 48 320 threads=10 best=5.820 median=6.638

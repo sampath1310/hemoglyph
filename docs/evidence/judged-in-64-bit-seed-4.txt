@@ -1,0 +1,16 @@
+stage:   8
+title:   64-bit judgement of the differing image of seed 4
+date:    2026-12-31 03:01:54
+commit:  dc8469f + local changes
+command: tools/baseline/.venv/Scripts/python.exe tools/baseline/judge.py --texts ~/AppData/Local/Temp/hemoglyph-new-8q67t8ld/0070.png
+exit:    0
+seconds: 8.93
+---
+INFO: Could not find files for the given pattern(s).
+D:\Projects\BloodLanguage\OCR\tools\baseline\.venv\Lib\site-packages\paddle\utils\cpp_extension\extension_utils.py:718: UserWarning: No ccache found. Please be aware that recompiling all source files may be required. You can download and install ccache from: https://github.com/ccache/ccache/blob/master/doc/INSTALL.md
+  warnings.warn(warning_message)
+0070: 19 lines in 64-bit. ONNX Runtime differs; Blood gives exactly the same
+    ONNX Runtime only: ([[294, 953], [686, 757], [722, 829], [330, 1025]], 'quality reader')
+    ONNX Runtime only: ([[311, 1246], [624, 1099], [635, 1123], [322, 1268]], '50% A/B receipt 50% 2026 S49.99 A/B')
+    missing from ONNX Runtime: ([[292, 952], [685, 756], [723, 829], [330, 1025]], 'quality reader')
+    missing from ONNX Runtime: ([[311, 1247], [624, 1100], [635, 1123], [322, 1268]], '50% A/B receipt 50% 2026 S49.99 A/B')

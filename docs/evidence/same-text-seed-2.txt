@@ -1,0 +1,22 @@
+stage:   7.3
+title:   700 more new images compared with PaddleOCR, seed 2, again
+date:    2026-12-30 21:22:10
+commit:  0610f70 + local changes
+command: tools/baseline/.venv/Scripts/python.exe tools/baseline/compare_new.py 2 700
+exit:    0
+seconds: 181.05
+---
+[33mResized image size (4084x527) exceeds max_side_limit of 4000. Resizing to fit within limit.[0m
+[33mResized image size (4141x739) exceeds max_side_limit of 4000. Resizing to fit within limit.[0m
+0054: 37 lines instead of 36
+0139: corners off by up to 1
+0139: '炊吉大了' instead of '炊大了' (scores 0.5998, 0.4471)
+0402: corners off by up to 1
+0456: 'q5H62' instead of 'q5:H62' (scores 0.5935, 0.5272)
+seed 2: 700 images, 10461 lines
+same text: 10423 of 10461 lines
+images with different boxes: 3
+images identical in every way: 696 of 700
+largest score difference: 0.006873
+time, loading included for the Blood tool only: 40.7 s and 123.2 s
+images are in ~\AppData\Local\Temp\ocr-new-jfkx3r75

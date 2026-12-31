@@ -1,0 +1,61 @@
+namespace hemoglyph.cli
+
+const NO_MODELS: str = "Run tools/get-models.ps1 to download the models, or name their folder with --models."
+
+/// Loads the models from a folder.
+pub fn load(folder: str) -> hemoglyph.Ocr needs { std.sys.Fs } fails { Problem } {
+    let files: Vec<Vec<u8>> = []
+    for path in ["$folder/tiny_det/inference.onnx", "$folder/tiny_rec/inference.onnx", "$folder/tiny_rec/inference.yml"] {
+        match try std.sys.Fs.read(path) {
+            .Ok(bytes) => files.push(move bytes),
+            .Err(e) => { fail Problem { code: "models_missing", message: "can't read a model file: $e. $NO_MODELS" } },
+        }
+    }
+    let .Ok(chars) = try files[2].to_str() else { fail Problem { code: "models_unusable", message: "$folder/tiny_rec/inference.yml is not text. $NO_MODELS" } }
+    match try hemoglyph.open(files[0], files[1], chars) {
+        .Ok(o) => move o,
+        .Err(e) => { fail Problem { code: e.code(), message: "$folder: ${e.text()}. $NO_MODELS" } },
+    }
+}
+
+/// Reads one image file.
+pub fn read_file(mut o: hemoglyph.Ocr, path: str) -> hemoglyph.Page needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    match try std.sys.Fs.read(path) {
+        .Err(e) => { fail Problem { code: "file_unreadable", message: "can't read the file: $e" } },
+        .Ok(bytes) => match try o.read(bytes) { .Ok(p) => move p, .Err(e) => { fail problem(e) } },
+    }
+}
+
+/// `hemoglyph read`: every image in the order given, whether it could be read or not.
+priv fn read_all(images: [str], models: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let o = match try load(models) { .Ok(o) => move o, .Err(p) => { return stop(p, json)? } }
+    let (failed, shown) = (false, 0u64)
+    if json { std.sys.Stdio.write_out("{\"version\":$FORMAT,\"images\":[")? }
+    for i in 0..images.len() {
+        let name = images[i]
+        let result = try read_file(mut o, name)
+        if result is .Err(_) { failed = true }
+        if json {
+            let entry = match result { .Ok(p) => std.json.encode(good(name, p)), .Err(p) => std.json.encode(Bad { image: name.clone(), ok: false, error: p.clone() }) }
+            std.sys.Stdio.write_out("${if i > 0 { "," } else { "" }}\n$entry")?
+            continue
+        }
+        match result {
+            .Err(p) => std.sys.Stdio.eprintln("hemoglyph: $name: ${p.message}"),
+            .Ok(p) => {
+                let text = if images.len() > 1 { "${if shown > 0 { "\n" } else { "" }}== $name\n" } else { "" }
+                for l in p.lines { text.push(l.text); text.push("\n") }
+                std.sys.Stdio.write_out(text)?
+                shown += 1
+            },
+        }
+    }
+    if json { std.sys.Stdio.write_out("\n]}\n")? }
+    if failed { 1 } else { 0 }
+}
+
+/// Reports a problem that stops everything.
+priv fn stop(p: Problem, json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json { std.sys.Stdio.write_out(failure(p.clone()))? } else { std.sys.Stdio.eprintln("hemoglyph: ${p.message}") }
+    1
+}

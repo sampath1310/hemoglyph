@@ -1,0 +1,91 @@
+namespace hemoglyph.reading
+
+/// One line of text: what it says, how certain that is (0 to 1), and where it is.
+pub struct Line { pub text: str, pub score: f64, pub place: Box }
+
+/// The models and everything else that stays the same between images.
+pub struct Reader {
+    detector: hemoglyph.engine.Engine
+    recognizer: hemoglyph.engine.Engine
+    chars: Vec<str>
+    table: hemoglyph.vision.Cubic
+}
+
+/// Buffers that are kept between images. One caller uses it at a time.
+pub struct Desk { detection: hemoglyph.engine.Work, seats: Vec<Seat> }
+
+/// The buffers and results of one thread that reads lines.
+priv struct Seat { work: hemoglyph.engine.Work, done: Vec<(u64, str, f64)>, problem: Option<hemoglyph.engine.Error> }
+
+pub fn Desk.new() -> Desk { Desk { detection: hemoglyph.engine.Work.new(), seats: [] } }
+
+/// Prepares a reader from the two models and the recognition model's characters.
+pub fn Reader.new(detection: hemoglyph.onnx.Graph, recognition: hemoglyph.onnx.Graph, move chars: Vec<str>) -> Reader fails { hemoglyph.engine.Error } {
+    let (detector, recognizer) = (hemoglyph.engine.Engine.new(detection, 3)?, hemoglyph.engine.Engine.classifier(recognition, 3)?)
+    if chars.len() != recognizer.classes() {
+        fail hemoglyph.engine.Error.Unsupported { node: "output", what: "it knows ${recognizer.classes()} characters but its list has ${chars.len()}" }
+    }
+    Reader { detector, recognizer, chars: move chars, table: hemoglyph.vision.Cubic.new() }
+}
+
+/// Finds the lines of text in an image, in reading order.
+pub fn Reader.find(r: Reader, s: hemoglyph.vision.Bgr, mut d: Desk) -> Vec<Box> needs { std.tasks.Tasks } fails { hemoglyph.engine.Error } {
+    if s.w == 0 || s.h == 0 { return [] }
+    detection_input(s, r.detector, mut d.detection)?
+    r.detector.run(mut d.detection, std.tasks.Tasks.width() > 1)
+    let (h, w) = r.detector.output_size(d.detection)
+    let (y, gap) = (r.detector.output(d.detection), r.detector.output_gap())
+    if gap == 1 { return boxes(y[0..w * h], w, h, s.w, s.h) }
+    let flat: Vec<f32> = []
+    for i in 0..w * h { flat.push(y[i * gap]) }
+    boxes(flat, w, h, s.w, s.h)
+}
+
+/// Reads one line. Returns its text and how certain that is.
+pub fn Reader.read_line(r: Reader, s: hemoglyph.vision.Bgr, b: Box, mut k: hemoglyph.engine.Work, threads: bool) -> (str, f64) needs { std.tasks.Tasks } fails { hemoglyph.engine.Error } {
+    recognition_input(cut(s, r.table, b), r.recognizer, mut k)?
+    r.recognizer.run(mut k, threads)
+    decode(r.recognizer.winners(k, 0, threads), r.chars)
+}
+
+/// Finds and reads all text in an image, in reading order.
+pub fn Reader.read(r: Reader, s: hemoglyph.vision.Bgr, mut d: Desk) -> Vec<Line> needs { std.tasks.Tasks } fails { hemoglyph.engine.Error } {
+    let found = r.find(s, mut d)?
+    let n = found.len()
+    if n == 0 { return [] }
+    // Longest lines first, so that no thread starts a long one when the others are finished.
+    let order: Vec<(u64, u64)> = []
+    for i in 0..n { let c = found[i].corners; order.push((recognition_width(across(c[0], c[1]), across(c[0], c[3])).0, i)) }
+    order.sort_by { a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else if a.1 < b.1 { .Less } else { .Greater } }
+    let width = std.num.min(std.tasks.Tasks.width(), n)
+    while d.seats.len() < width { d.seats.push(Seat { work: hemoglyph.engine.Work.new(), done: [], problem: .None }) }
+    let next = std.sync.Atomic.new<u64>(0)
+    // With few lines, threads that have none left help with the lines of others.
+    let help = n <= 8
+    std.tasks.par_for_chunks_mut(mut d.seats[0..width], 1) { _, part =>
+        part[0].done = []
+        part[0].problem = .None
+        while true {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= n { break }
+            let which = order[i].1
+            match try r.read_line(s, found[which], mut part[0].work, help) {
+                .Ok((text, score)) => part[0].done.push((which, text, score)),
+                .Err(e) => { part[0].problem = .Some(e); break },
+            }
+        }
+    }
+    let out: Vec<Line> = []
+    for b in found { out.push(Line { text: "", score: 0.0, place: b }) }
+    for i in 0..width {
+        if d.seats[i].problem is .Some(e) { fail e.clone() }
+        for (which, text, score) in d.seats[i].done { out[which].text = text.clone(); out[which].score = score }
+    }
+    out
+}
+
+/// A rounded-up distance of at least 1.
+priv fn across(a: hemoglyph.vision.Point, b: hemoglyph.vision.Point) -> u64 {
+    let (dx, dy) = ((a.x - b.x).to_f64(), (a.y - b.y).to_f64())
+    std.num.max(std.f64.ceil(std.f64.sqrt(dx * dx + dy * dy)).to_u64(), 1)
+}

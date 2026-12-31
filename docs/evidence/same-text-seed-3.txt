@@ -1,0 +1,18 @@
+stage:   7.3
+title:   300 fresh images, final program, seed 3
+date:    2026-12-30 21:40:56
+commit:  1692a5a + local changes
+command: tools/baseline/.venv/Scripts/python.exe tools/baseline/compare_new.py 3 300
+exit:    0
+seconds: 71.31
+---
+0007: corners off by up to 1
+0007: '上383' instead of '上33' (scores 0.5920, 0.7195)
+0146: corners off by up to 1
+seed 3: 300 images, 4244 lines
+same text: 4243 of 4244 lines
+images with different boxes: 2
+images identical in every way: 298 of 300
+largest score difference: 0.004749
+time, loading included for the Blood tool only: 17.7 s and 46.4 s
+images are in ~\AppData\Local\Temp\ocr-new-vygdhnnb

@@ -1,0 +1,187 @@
+/// Reads ONNX model files into a graph.
+namespace hemoglyph.onnx
+
+pub enum Error {
+    /// The file isn't valid Protobuf.
+    Damaged { at: u64 }
+    /// The file is valid but holds something this project doesn't support.
+    Unsupported { what: str }
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Damaged(at) => "the model file is damaged near byte $at",
+        .Unsupported(what) => what.clone(),
+    }
+}
+
+pub struct Attr {
+    pub name: str
+    pub ints: Vec<i64>
+    pub float: f32
+    pub text: str
+}
+
+pub struct Node {
+    pub op: str
+    pub name: str
+    pub inputs: Vec<str>
+    pub outputs: Vec<str>
+    pub attrs: Vec<Attr>
+}
+
+pub struct Weight {
+    pub name: str
+    pub tensor: hemoglyph.nn.Tensor
+}
+
+pub struct Graph {
+    pub opset: i64
+    pub nodes: Vec<Node>
+    pub weights: Vec<Weight>
+    pub inputs: Vec<str>
+    pub outputs: Vec<str>
+}
+
+/// The integers of an attribute, or an empty list if it's missing.
+pub fn Node.ints(n: Node, name: str) -> Vec<i64> {
+    for a in n.attrs { if a.name == name { return a.ints.clone() } }
+    []
+}
+
+pub fn Node.int(n: Node, name: str, missing: i64) -> i64 {
+    let v = n.ints(name)
+    if v.len() == 1 { v[0] } else { missing }
+}
+
+pub fn Node.float(n: Node, name: str, missing: f32) -> f32 {
+    for a in n.attrs { if a.name == name { return a.float } }
+    missing
+}
+
+pub fn Node.text(n: Node, name: str) -> str {
+    for a in n.attrs { if a.name == name { return a.text.clone() } }
+    ""
+}
+
+/// Reads a whole model file.
+pub fn parse(data: [u8]) -> Graph fails { Error } {
+    try { model(data)? } catch {
+        proto.Error { at, .. } => fail Error.Damaged(at),
+        _ => ?,
+    }
+}
+
+priv fn model(data: [u8]) -> Graph fails { Error, proto.Error } {
+    let g = Graph { opset: 0, nodes: [], weights: [], inputs: [], outputs: [] }
+    let r = proto.Reader.new(data, proto.Options { max_message_bytes: 1073741824 })?
+    let found = false
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            7 => {
+                found = true
+                graph(data, r.child(data, f)?, mut g)?
+            },
+            8 => {
+                let o = r.child(data, f)?
+                let (domain, version) = ("", 0i64)
+                while o.next(data)? is .Some(x) {
+                    match x.number() {
+                        1 => domain = o.string(data, x)?,
+                        2 => version = o.int64(data, x)?,
+                        _ => {},
+                    }
+                }
+                if domain == "" { g.opset = version }
+            },
+            _ => {},
+        }
+    }
+    if !found { fail Error.Unsupported("the file holds no ONNX graph") }
+    g
+}
+
+priv fn graph(data: [u8], move r: proto.Reader, mut g: Graph) fails { Error, proto.Error } {
+    let inputs: Vec<str> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => g.nodes.push(node(data, r.child(data, f)?)?),
+            5 => g.weights.push(weight(data, r.child(data, f)?)?),
+            11 => inputs.push(value_name(data, r.child(data, f)?)?),
+            12 => g.outputs.push(value_name(data, r.child(data, f)?)?),
+            _ => {},
+        }
+    }
+    // Older files also list weights as inputs.
+    for name in inputs {
+        let is_weight = false
+        for w in g.weights { if w.name == name { is_weight = true } }
+        if !is_weight { g.inputs.push(name.clone()) }
+    }
+}
+
+priv fn value_name(data: [u8], move r: proto.Reader) -> str fails { proto.Error } {
+    let name = ""
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { name = r.string(data, f)? }
+    }
+    name
+}
+
+priv fn node(data: [u8], move r: proto.Reader) -> Node fails { proto.Error } {
+    let n = Node { op: "", name: "", inputs: [], outputs: [], attrs: [] }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => n.inputs.push(r.string(data, f)?),
+            2 => n.outputs.push(r.string(data, f)?),
+            3 => n.name = r.string(data, f)?,
+            4 => n.op = r.string(data, f)?,
+            5 => n.attrs.push(attr(data, r.child(data, f)?)?),
+            _ => {},
+        }
+    }
+    n
+}
+
+priv fn attr(data: [u8], move r: proto.Reader) -> Attr fails { proto.Error } {
+    let a = Attr { name: "", ints: [], float: 0.0, text: "" }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => a.name = r.string(data, f)?,
+            2 => a.float = r.float(data, f)?,
+            3 => a.ints.push(r.int64(data, f)?),
+            4 => a.text = r.string(data, f)?,
+            8 => r.read_repeated_int64(data, f, mut a.ints)?,
+            _ => {},
+        }
+    }
+    a
+}
+
+priv fn weight(data: [u8], move r: proto.Reader) -> Weight fails { Error, proto.Error } {
+    let (name, kind) = ("", 0i64)
+    let dims: Vec<i64> = []
+    let values: Vec<f32> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => r.read_repeated_int64(data, f, mut dims)?,
+            2 => kind = r.int64(data, f)?,
+            4 => r.read_repeated_float(data, f, mut values)?,
+            8 => name = r.string(data, f)?,
+            // Raw little-endian values have the same bytes as a packed float field.
+            9 => r.read_repeated_float(data, f, mut values)?,
+            14 => if r.int64(data, f)? != 0 { fail Error.Unsupported("weight '$name' is stored outside the model file") },
+            _ => {},
+        }
+    }
+    if kind != 1 { fail Error.Unsupported("weight '$name' has data type $kind; only 32-bit floats are supported") }
+    let shape: Vec<u64> = []
+    for d in dims {
+        if d < 0 { fail Error.Unsupported("weight '$name' has a negative dimension") }
+        shape.push(d.to_u64())
+    }
+    let tensor = hemoglyph.nn.Tensor.new(move shape, move values) catch {
+        _ => fail Error.Unsupported("weight '$name' has the wrong amount of data"),
+    }
+    Weight { name, tensor }
+}

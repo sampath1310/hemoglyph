@@ -1,0 +1,7 @@
+/// Programs that check and time the library. Not needed to use it.
+Package {
+    name: "hemoglyph.dev"
+    version: "0.1.0"
+    src: "."
+    deps: [Dep { name: "hemoglyph", caps: [.Scheduler] }, Dep { name: "image", source: .Blood }]
+}

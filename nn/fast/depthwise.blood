@@ -1,0 +1,280 @@
+namespace hemoglyph.nn.fast
+
+/// A convolution with one filter per channel. Weights are `[KH][KW][S]`.
+pub struct Depthwise {
+    pub channels: u64
+    pub kh: u64
+    pub kw: u64
+    pub spec: hemoglyph.nn.ConvSpec
+    priv weights: Vec<f32>
+    priv bias: Vec<f32>
+}
+
+/// Rearranges `[C, 1, KH, KW]` weights. `bias` is empty or holds `channels` values.
+pub fn Depthwise.new(w: [f32], bias: [f32], channels: u64, kh: u64, kw: u64, spec: hemoglyph.nn.ConvSpec) -> Depthwise fails { hemoglyph.nn.ShapeError } {
+    if w.len() != channels * kh * kw || (bias.len() != 0 && bias.len() != channels) || spec.groups != channels || kh == 0 || kw == 0 {
+        fail hemoglyph.nn.ShapeError { what: "depthwise convolution weights have the wrong size" }
+    }
+    let s = padded(channels)
+    let packed: Vec<f32> = Vec.filled(s * kh * kw, 0.0)
+    for c in 0..channels {
+        for k in 0..kh * kw { packed[k * s + c] = w[c * kh * kw + k] }
+    }
+    let b: Vec<f32> = Vec.filled(s, 0.0)
+    for c in 0..bias.len() { b[c] = bias[c] }
+    Depthwise { channels, kh, kw, spec, weights: packed, bias: b }
+}
+
+/// Fills output rows starting at `row`. `x` is the whole `h` by `w` input; `y` holds whole rows of
+/// `ow` pixels.
+pub fn Depthwise.run(d: Depthwise, x: [f32], h: u64, w: u64, row: u64, ow: u64, mut y: [f32]) {
+    let s = padded(d.channels)
+    let sp = d.spec
+    let rows = y.len() / (ow * s)
+    // Output columns whose kernel lies fully inside the input.
+    let right = if w + sp.pad_left >= d.kw { std.num.min((w + sp.pad_left - d.kw) / sp.stride_w + 1, ow) } else { 0 }
+    let left = std.num.min((sp.pad_left + sp.stride_w - 1) / sp.stride_w, right)
+    // Pixels handled together: few enough that their input stays in the fastest cache.
+    let block = std.num.max(1024 / s, 4)
+    for r in 0..rows {
+        let top = (row + r) * sp.stride_h
+        let line = r * ow * s
+        for c in 0..left { pixel_any(d, x, h, w, top, c * sp.stride_w, s, mut y[line + c * s..line + (c + 1) * s]) }
+        let c = left
+        while c < right {
+            let n = std.num.min(block, right - c)
+            d.inside(x, h, w, top, c * sp.stride_w - sp.pad_left, s, mut y[line + c * s..line + (c + n) * s])
+            c += n
+        }
+        for c in right..ow { pixel_any(d, x, h, w, top, c * sp.stride_w, s, mut y[line + c * s..line + (c + 1) * s]) }
+    }
+}
+
+/// A run of output pixels whose kernels start at input column `col` and don't cross the left or
+/// right edge. They may cross the top or bottom edge.
+priv fn Depthwise.inside(d: Depthwise, x: [f32], h: u64, w: u64, top: u64, col: u64, s: u64, mut y: [f32]) {
+    let pt = d.spec.pad_top
+    let step = d.spec.stride_w * s
+    let ky0 = if top < pt { pt - top } else { 0 }
+    let ky1 = std.num.min(d.kh, if h + pt > top { h + pt - top } else { 0 })
+    let span = (y.len() / s - 1) * step + d.kw * s
+    let wl = d.kw * s
+    let wt: [f32] = d.weights
+    let at = if ky1 > ky0 { ((top + ky0 - pt) * w + col) * s } else { 0 }
+    let line = w * s
+    if d.kw == 3 && ky0 == 0 && ky1 == 3 {
+        rows_3x3(x[at..at + span], x[at + line..at + line + span], x[at + 2 * line..at + 2 * line + span],
+            wt[0..wl], wt[wl..2 * wl], wt[2 * wl..3 * wl], d.bias, s, step, mut y)
+        return
+    }
+    for px in 0..y.len() / s { set_pixel(d.bias, mut y[px * s..(px + 1) * s]) }
+    let ky = ky0
+    while ky < ky1 {
+        let a = at + (ky - ky0) * line
+        let (xr, wr) = (x[a..a + span], wt[ky * wl..(ky + 1) * wl])
+        if d.kw == 5 && ky + 1 < ky1 {
+            rows_2x5(xr, x[a + line..a + line + span], wr, wt[(ky + 1) * wl..(ky + 2) * wl], s, step, mut y)
+            ky += 2
+            continue
+        }
+        if d.kw == 5 { rows_1x5(xr, wr, s, step, mut y) }
+        else if d.kw == 3 { rows_1x3(xr, wr, s, step, mut y) }
+        else { for k in 0..d.kw { rows_1x1(xr[k * s..span - (d.kw - 1 - k) * s], wr[k * s..(k + 1) * s], s, step, mut y) } }
+        ky += 1
+    }
+}
+
+/// A whole 3x3 kernel along a run of pixels, with the weights kept in registers.
+@overflow(wrap)
+priv fn rows_3x3(x0: [f32], x1: [f32], x2: [f32], w0: [f32], w1: [f32], w2: [f32], b: [f32], s: u64, step: u64, mut y: [f32]) {
+    // Every slice below has this length, so one bounds check covers all the loads of a pixel.
+    let len = (y.len() / s - 1) * step + 8
+    let v: u64 = 0
+    while v < s {
+        let k00 = std.simd.f32x8.load_slice(w0, v)
+        let k01 = std.simd.f32x8.load_slice(w0, v + s)
+        let k02 = std.simd.f32x8.load_slice(w0, v + 2 * s)
+        let k10 = std.simd.f32x8.load_slice(w1, v)
+        let k11 = std.simd.f32x8.load_slice(w1, v + s)
+        let k12 = std.simd.f32x8.load_slice(w1, v + 2 * s)
+        let k20 = std.simd.f32x8.load_slice(w2, v)
+        let k21 = std.simd.f32x8.load_slice(w2, v + s)
+        let k22 = std.simd.f32x8.load_slice(w2, v + 2 * s)
+        let x00 = x0[v..v + len]
+        let x01 = x0[v + s..v + s + len]
+        let x02 = x0[v + 2 * s..v + 2 * s + len]
+        let x10 = x1[v..v + len]
+        let x11 = x1[v + s..v + s + len]
+        let x12 = x1[v + 2 * s..v + 2 * s + len]
+        let x20 = x2[v..v + len]
+        let x21 = x2[v + s..v + s + len]
+        let x22 = x2[v + 2 * s..v + 2 * s + len]
+        let first = std.simd.f32x8.load_slice(b, v)
+        let (p, q) = (0u64, v)
+        while p < len {
+            let a = first
+            a = std.simd.f32x8.load_slice(x00, p).fma(k00, a)
+            a = std.simd.f32x8.load_slice(x01, p).fma(k01, a)
+            a = std.simd.f32x8.load_slice(x02, p).fma(k02, a)
+            a = std.simd.f32x8.load_slice(x10, p).fma(k10, a)
+            a = std.simd.f32x8.load_slice(x11, p).fma(k11, a)
+            a = std.simd.f32x8.load_slice(x12, p).fma(k12, a)
+            a = std.simd.f32x8.load_slice(x20, p).fma(k20, a)
+            a = std.simd.f32x8.load_slice(x21, p).fma(k21, a)
+            a = std.simd.f32x8.load_slice(x22, p).fma(k22, a)
+            std.simd.f32x8.store_slice(a, mut y, q)
+            p += step
+            q += s
+        }
+        v += 8
+    }
+}
+
+/// Adds two kernel rows of 5 along a run of pixels.
+@overflow(wrap)
+priv fn rows_2x5(x0: [f32], x1: [f32], w0: [f32], w1: [f32], s: u64, step: u64, mut y: [f32]) {
+    // Every slice below has this length, so one bounds check covers all the loads of a pixel.
+    let len = (y.len() / s - 1) * step + 8
+    let v: u64 = 0
+    while v < s {
+        let k00 = std.simd.f32x8.load_slice(w0, v)
+        let k01 = std.simd.f32x8.load_slice(w0, v + s)
+        let k02 = std.simd.f32x8.load_slice(w0, v + 2 * s)
+        let k03 = std.simd.f32x8.load_slice(w0, v + 3 * s)
+        let k04 = std.simd.f32x8.load_slice(w0, v + 4 * s)
+        let k10 = std.simd.f32x8.load_slice(w1, v)
+        let k11 = std.simd.f32x8.load_slice(w1, v + s)
+        let k12 = std.simd.f32x8.load_slice(w1, v + 2 * s)
+        let k13 = std.simd.f32x8.load_slice(w1, v + 3 * s)
+        let k14 = std.simd.f32x8.load_slice(w1, v + 4 * s)
+        let x00 = x0[v..v + len]
+        let x01 = x0[v + s..v + s + len]
+        let x02 = x0[v + 2 * s..v + 2 * s + len]
+        let x03 = x0[v + 3 * s..v + 3 * s + len]
+        let x04 = x0[v + 4 * s..v + 4 * s + len]
+        let x10 = x1[v..v + len]
+        let x11 = x1[v + s..v + s + len]
+        let x12 = x1[v + 2 * s..v + 2 * s + len]
+        let x13 = x1[v + 3 * s..v + 3 * s + len]
+        let x14 = x1[v + 4 * s..v + 4 * s + len]
+        let (p, q) = (0u64, v)
+        while p < len {
+            let a = std.simd.f32x8.load_slice(y, q)
+            a = std.simd.f32x8.load_slice(x00, p).fma(k00, a)
+            a = std.simd.f32x8.load_slice(x01, p).fma(k01, a)
+            a = std.simd.f32x8.load_slice(x02, p).fma(k02, a)
+            a = std.simd.f32x8.load_slice(x03, p).fma(k03, a)
+            a = std.simd.f32x8.load_slice(x04, p).fma(k04, a)
+            a = std.simd.f32x8.load_slice(x10, p).fma(k10, a)
+            a = std.simd.f32x8.load_slice(x11, p).fma(k11, a)
+            a = std.simd.f32x8.load_slice(x12, p).fma(k12, a)
+            a = std.simd.f32x8.load_slice(x13, p).fma(k13, a)
+            a = std.simd.f32x8.load_slice(x14, p).fma(k14, a)
+            std.simd.f32x8.store_slice(a, mut y, q)
+            p += step
+            q += s
+        }
+        v += 8
+    }
+}
+
+/// Adds one kernel row of 5 along a run of pixels.
+@overflow(wrap)
+priv fn rows_1x5(x0: [f32], w0: [f32], s: u64, step: u64, mut y: [f32]) {
+    // Every slice below has this length, so one bounds check covers all the loads of a pixel.
+    let len = (y.len() / s - 1) * step + 8
+    let v: u64 = 0
+    while v < s {
+        let k00 = std.simd.f32x8.load_slice(w0, v)
+        let k01 = std.simd.f32x8.load_slice(w0, v + s)
+        let k02 = std.simd.f32x8.load_slice(w0, v + 2 * s)
+        let k03 = std.simd.f32x8.load_slice(w0, v + 3 * s)
+        let k04 = std.simd.f32x8.load_slice(w0, v + 4 * s)
+        let x00 = x0[v..v + len]
+        let x01 = x0[v + s..v + s + len]
+        let x02 = x0[v + 2 * s..v + 2 * s + len]
+        let x03 = x0[v + 3 * s..v + 3 * s + len]
+        let x04 = x0[v + 4 * s..v + 4 * s + len]
+        let (p, q) = (0u64, v)
+        while p < len {
+            let a = std.simd.f32x8.load_slice(y, q)
+            a = std.simd.f32x8.load_slice(x00, p).fma(k00, a)
+            a = std.simd.f32x8.load_slice(x01, p).fma(k01, a)
+            a = std.simd.f32x8.load_slice(x02, p).fma(k02, a)
+            a = std.simd.f32x8.load_slice(x03, p).fma(k03, a)
+            a = std.simd.f32x8.load_slice(x04, p).fma(k04, a)
+            std.simd.f32x8.store_slice(a, mut y, q)
+            p += step
+            q += s
+        }
+        v += 8
+    }
+}
+
+/// Adds one kernel row of 3 along a run of pixels.
+@overflow(wrap)
+priv fn rows_1x3(x0: [f32], w0: [f32], s: u64, step: u64, mut y: [f32]) {
+    // Every slice below has this length, so one bounds check covers all the loads of a pixel.
+    let len = (y.len() / s - 1) * step + 8
+    let v: u64 = 0
+    while v < s {
+        let k00 = std.simd.f32x8.load_slice(w0, v)
+        let k01 = std.simd.f32x8.load_slice(w0, v + s)
+        let k02 = std.simd.f32x8.load_slice(w0, v + 2 * s)
+        let x00 = x0[v..v + len]
+        let x01 = x0[v + s..v + s + len]
+        let x02 = x0[v + 2 * s..v + 2 * s + len]
+        let (p, q) = (0u64, v)
+        while p < len {
+            let a = std.simd.f32x8.load_slice(y, q)
+            a = std.simd.f32x8.load_slice(x00, p).fma(k00, a)
+            a = std.simd.f32x8.load_slice(x01, p).fma(k01, a)
+            a = std.simd.f32x8.load_slice(x02, p).fma(k02, a)
+            std.simd.f32x8.store_slice(a, mut y, q)
+            p += step
+            q += s
+        }
+        v += 8
+    }
+}
+
+/// Adds one kernel value along a run of pixels.
+@overflow(wrap)
+priv fn rows_1x1(x0: [f32], w0: [f32], s: u64, step: u64, mut y: [f32]) {
+    // Every slice below has this length, so one bounds check covers all the loads of a pixel.
+    let len = (y.len() / s - 1) * step + 8
+    let v: u64 = 0
+    while v < s {
+        let k00 = std.simd.f32x8.load_slice(w0, v)
+        let x00 = x0[v..v + len]
+        let (p, q) = (0u64, v)
+        while p < len {
+            let a = std.simd.f32x8.load_slice(y, q)
+            a = std.simd.f32x8.load_slice(x00, p).fma(k00, a)
+            std.simd.f32x8.store_slice(a, mut y, q)
+            p += step
+            q += s
+        }
+        v += 8
+    }
+}
+
+priv fn set_pixel(b: [f32], mut y: [f32]) { let _ = y.copy_from(b) }
+
+/// One pixel at any position, skipping the part of the kernel outside the input.
+priv fn pixel_any(d: Depthwise, x: [f32], h: u64, w: u64, top: u64, start: u64, s: u64, mut y: [f32]) {
+    let (pt, pl) = (d.spec.pad_top, d.spec.pad_left)
+    let ky0 = if top < pt { pt - top } else { 0 }
+    let kx0 = if start < pl { pl - start } else { 0 }
+    let ky1 = std.num.min(d.kh, if h + pt > top { h + pt - top } else { 0 })
+    let kx1 = std.num.min(d.kw, if w + pl > start { w + pl - start } else { 0 })
+    y.copy_from(d.bias)
+    let wt: [f32] = d.weights
+    for ky in ky0..ky1 {
+        for kx in kx0..kx1 {
+            let at = ((top + ky - pt) * w + start + kx - pl) * s
+            let wa = (ky * d.kw + kx) * s
+            rows_1x1(x[at..at + s], wt[wa..wa + s], s, s, mut y)
+        }
+    }
+}

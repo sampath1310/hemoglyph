@@ -1,0 +1,99 @@
+/// The `hemoglyph` command: reads the text in images, for people, programs and AI agents.
+namespace hemoglyph.cli
+
+pub const VERSION: str = "0.1.0"
+
+const USAGE: str = "usage: hemoglyph read IMAGE... [--json] [--models FOLDER]
+       hemoglyph doctor [--json] [--models FOLDER]
+       hemoglyph mcp --allow FOLDER... [--models FOLDER]
+
+  read     print the text in each image, one line per row, from top to bottom
+  doctor   check that the models are there and that reading works
+  mcp      serve the read_text tool to AI agents over standard input and output
+
+  --json           print one JSON document, errors included, and nothing else
+  --models FOLDER  where the models are (default: the models folder beside this program)
+  --allow FOLDER   a folder whose images the agent may read; can be repeated
+
+Exit codes: 0 all went well, 1 something could not be read, 2 wrong arguments.
+"
+
+/// What the command line asks for.
+@derive(Eq, Show)
+pub enum Task { Read { images: Vec<str> }, Doctor, Serve { allowed: Vec<str> }, Help, Version }
+
+/// A task and its options.
+@derive(Eq, Show)
+pub struct Request { pub task: Task, pub json: bool, pub models: Option<str> }
+
+/// The arguments make no sense.
+@derive(Eq, Show)
+pub struct Misuse { pub why: str }
+
+/// Understands the arguments after the program's name.
+pub fn request(args: [str]) -> Request fails { Misuse } {
+    if args.len() == 0 { fail Misuse { why: "nothing to do" } }
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") { return Request { task: .Help, json: false, models: .None } }
+    if args.len() == 1 && args[0] == "--version" { return Request { task: .Version, json: false, models: .None } }
+    let verb = args[0].clone()
+    if verb != "read" && verb != "doctor" && verb != "mcp" { fail Misuse { why: "unknown command: $verb" } }
+    let (names, allowed, json, models) = (Vec.new<str>(), Vec.new<str>(), false, Option.None<str>)
+    let (i, plain) = (1u64, false)
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if plain || !a.starts_with("-") { names.push(a.clone()); continue }
+        if a == "--" { plain = true; continue }
+        if a == "--json" && verb != "mcp" { json = true; continue }
+        if a == "--models" || (a == "--allow" && verb == "mcp") {
+            if i >= args.len() { fail Misuse { why: "$a needs a folder" } }
+            if a == "--models" { models = .Some(args[i].clone()) } else { allowed.push(args[i].clone()) }
+            i += 1
+            continue
+        }
+        fail Misuse { why: "unknown option for $verb: $a" }
+    }
+    if verb == "read" {
+        if names.len() == 0 { fail Misuse { why: "no image given" } }
+        return Request { task: .Read { images: move names }, json, models: move models }
+    }
+    if names.len() > 0 { fail Misuse { why: "$verb takes no file names: ${names[0]}" } }
+    if verb == "doctor" { return Request { task: .Doctor, json, models: move models } }
+    if allowed.len() == 0 { fail Misuse { why: "mcp needs at least one --allow FOLDER" } }
+    Request { task: .Serve { allowed: move allowed }, json, models: move models }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args())? }
+}
+
+/// Does what the arguments ask and returns the exit code.
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let r = request(args) catch {
+        Misuse { why } => {
+            if wants_json(args) { std.sys.Stdio.write_out(failure(Problem { code: "bad_arguments", message: why.clone() }))? } else { std.sys.Stdio.eprintln("hemoglyph: $why\n\n$USAGE") }
+            return 2
+        }
+    }
+    let models = match r.models { .Some(m) => m.clone(), .None => beside()? }
+    match r.task {
+        .Help => { std.sys.Stdio.write_out(USAGE)?; 0 },
+        .Version => { std.sys.Stdio.write_out("hemoglyph $VERSION\n")?; 0 },
+        .Read { images } => read_all(images, models, r.json)?,
+        .Doctor => doctor(models, r.json)?,
+        .Serve { allowed } => serve(allowed, models),
+    }
+}
+
+priv fn wants_json(args: [str]) -> bool {
+    for a in args { if a == "--json" { return true } }
+    false
+}
+
+/// The models folder beside this program.
+priv fn beside() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let me = std.sys.Process.self_path()?.replace("\\", "/")
+    let end = me.len()
+    while end > 0 && !me[0..end].ends_with("/") { end = me.floor_char_boundary(end - 1) }
+    "${me[0..end]}models"
+}

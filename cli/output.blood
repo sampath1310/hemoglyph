@@ -1,0 +1,38 @@
+namespace hemoglyph.cli
+
+/// The version of the JSON format. It goes up only when existing programs could break.
+pub const FORMAT: i64 = 1
+
+/// Something that went wrong: `code` is fixed, for programs; `message` is for people.
+@derive(Eq, Show, std.Json)
+pub struct Problem { pub code: str, pub message: str }
+
+@derive(std.Json)
+pub struct Found { pub text: str, pub score: f64, pub box: Vec<Vec<i64>> }
+
+/// One image that was read.
+@derive(std.Json)
+pub struct Good { pub image: str, pub ok: bool, pub width: u64, pub height: u64, pub lines: Vec<Found> }
+
+/// One image that was not.
+@derive(std.Json)
+pub struct Bad { pub image: str, pub ok: bool, pub error: Problem }
+
+@derive(std.Json)
+priv struct Failure { version: i64, ok: bool, error: Problem }
+
+/// The JSON document for a problem that stops everything.
+pub fn failure(move p: Problem) -> str { "${std.json.encode(Failure { version: FORMAT, ok: false, error: move p })}\n" }
+
+/// One image's lines in the form that JSON shows.
+pub fn good(name: str, p: hemoglyph.Page) -> Good {
+    let g = Good { image: name.clone(), ok: true, width: p.width, height: p.height, lines: [] }
+    for l in p.lines {
+        let f = Found { text: l.text.clone(), score: l.score, box: [] }
+        for c in l.place.corners { f.box.push([c.x, c.y]) }
+        g.lines.push(move f)
+    }
+    g
+}
+
+priv fn problem(e: hemoglyph.Error) -> Problem { Problem { code: e.code(), message: e.text() } }

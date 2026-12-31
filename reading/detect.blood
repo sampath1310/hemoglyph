@@ -1,0 +1,147 @@
+/// Finds and reads the text in an image, following PaddleOCR's steps for its PP-OCRv6 models.
+namespace hemoglyph.reading
+
+/// Where a line of text is, in pixels of the original image: top left, top right, bottom right, bottom left.
+@derive(Copy)
+pub struct Box { pub corners: [hemoglyph.vision.Point; 4], pub score: f64 }
+
+priv fn even(v: f64) -> u64 { std.f64.round_ties_even(v).to_u64() }
+
+/// The size at which the detection model sees an image.
+pub fn detection_size(w: u64, h: u64) -> (u64, u64) {
+    let ratio = if std.num.min(w, h) < 64 { 64.0 / std.num.min(w, h).to_f64() } else { 1.0 }
+    let (rw, rh) = ((w.to_f64() * ratio).to_u64(), (h.to_f64() * ratio).to_u64())
+    let most = std.num.max(rw, rh)
+    if most > 4000 {
+        let less = 4000.0 / most.to_f64()
+        rw = (rw.to_f64() * less).to_u64()
+        rh = (rh.to_f64() * less).to_u64()
+    }
+    (std.num.max(even(rw.to_f64() / 32.0) * 32, 32), std.num.max(even(rh.to_f64() / 32.0) * 32, 32))
+}
+
+const MEAN: [f64; 3] = [0.485, 0.456, 0.406]
+const SPREAD: [f64; 3] = [0.229, 0.224, 0.225]
+
+/// Images smaller than this in total get a black border on the right and below.
+priv fn enlarged(s: hemoglyph.vision.Bgr) -> hemoglyph.vision.Bgr {
+    let (w, h) = (std.num.max(s.w, 32), std.num.max(s.h, 32))
+    let data: Vec<u8> = Vec.filled(w * h * 3, 0)
+    for y in 0..s.h { for x in 0..s.w * 3 { data[y * w * 3 + x] = s.data[y * s.w * 3 + x] } }
+    hemoglyph.vision.Bgr { w, h, data }
+}
+
+/// Resizes the image and hands it to the detection model.
+pub fn detection_input(s: hemoglyph.vision.Bgr, e: hemoglyph.engine.Engine, mut k: hemoglyph.engine.Work) needs { std.tasks.Tasks } fails { hemoglyph.engine.Error } {
+    if s.w + s.h < 64 { fill_detection(enlarged(s), e, mut k)? } else { fill_detection(s, e, mut k)? }
+}
+
+priv fn fill_detection(s: hemoglyph.vision.Bgr, e: hemoglyph.engine.Engine, mut k: hemoglyph.engine.Work) needs { std.tasks.Tasks } fails { hemoglyph.engine.Error } {
+    let (w, h) = detection_size(s.w, s.h)
+    let same = w == s.w && h == s.h
+    let small = if same { hemoglyph.vision.Bgr { w: 0, h: 0, data: [] } } else { s.resize(w, h) }
+    let px: [u8] = if same { s.data } else { small.data }
+    // One table per channel is quicker than doing the sums for each pixel.
+    let table: Vec<f32> = []
+    for c in 0..3u64 {
+        let (scale, shift) = (((1.0 / 255.0) / SPREAD[c]).to_f32(), (-MEAN[c] / SPREAD[c]).to_f32())
+        for v in 0..256u64 { table.push(v.to_f32() * scale + shift) }
+    }
+    e.prepare(mut k, h, w)?
+    let x = k.take_input()
+    let gap = e.input_gap()
+    let turn = 32 * w
+    std.tasks.par_for_chunks_mut(mut x[0..w * h * gap], turn * gap) { i, part => normalise(px[i * turn * 3..], table, gap, mut part) }
+    k.give_input(move x)
+}
+
+priv fn normalise(px: [u8], table: [f32], gap: u64, mut out: [f32]) {
+    let (b, g, r) = (table[0..256], table[256..512], table[512..768])
+    for i in 0..out.len() / gap {
+        let p = px[i * 3..i * 3 + 3]
+        let o = i * gap
+        out[o] = b[p[0].to_u64()]
+        out[o + 1] = g[p[1].to_u64()]
+        out[o + 2] = r[p[2].to_u64()]
+    }
+}
+
+/// How far a box's average probability must reach.
+const ENOUGH: f64 = 0.6
+
+/// The average probability inside a box.
+priv fn box_score(prob: [f32], w: u64, h: u64, c: [hemoglyph.vision.Corner; 4]) -> f64 {
+    let (least_x, most_x, least_y, most_y) = (c[0].x, c[0].x, c[0].y, c[0].y)
+    for p in c {
+        least_x = std.f32.min(least_x, p.x)
+        most_x = std.f32.max(most_x, p.x)
+        least_y = std.f32.min(least_y, p.y)
+        most_y = std.f32.max(most_y, p.y)
+    }
+    let left = std.num.clamp(std.f32.floor(least_x).to_i64(), 0, w.to_i64() - 1)
+    let right = std.num.clamp(std.f32.ceil(most_x).to_i64(), 0, w.to_i64() - 1)
+    let top = std.num.clamp(std.f32.floor(least_y).to_i64(), 0, h.to_i64() - 1)
+    let bottom = std.num.clamp(std.f32.ceil(most_y).to_i64(), 0, h.to_i64() - 1)
+    let (bw, bh) = ((right - left + 1).to_u64(), (bottom - top + 1).to_u64())
+    let p: Vec<hemoglyph.vision.Point> = []
+    for q in c { p.push(hemoglyph.vision.Point { x: (q.x - left.to_f32()).to_i64(), y: (q.y - top.to_f32()).to_i64() }) }
+    let mask = hemoglyph.vision.fill(p, bw, bh)
+    let (sum, count) = (0.0f64, 0u64)
+    for y in 0..bh {
+        let row = prob[(top.to_u64() + y) * w + left.to_u64()..]
+        for x in 0..bw { if mask[y * bw + x] != 0 { sum += row[x].to_f64(); count += 1 } }
+    }
+    if count == 0 { 0.0 } else { sum / count.to_f64() }
+}
+
+/// Turns the detection model's `w` by `h` map of text probabilities into boxes on an image of
+/// `to_w` by `to_h` pixels, in reading order.
+pub fn boxes(prob: [f32], w: u64, h: u64, to_w: u64, to_h: u64) -> Vec<Box> requires prob.len() == w * h {
+    let mask: Vec<u8> = Vec.filled(w * h, 0)
+    for i in 0..w * h { mask[i] = if prob[i] > 0.3 { 1 } else { 0 } }
+    let (sx, sy) = (to_w.to_f64() / w.to_f64(), to_h.to_f64() / h.to_f64())
+    let out: Vec<Box> = []
+    let outlines = hemoglyph.vision.contours(mask, w, h)
+    for i in 0..std.num.min(outlines.len(), 3000) {
+        let r = hemoglyph.vision.min_area_rect(outlines[i])
+        if std.f32.min(r.w, r.h) < 3.0 { continue }
+        let c = r.corners()
+        let score = box_score(prob, w, h, c)
+        if score < ENOUGH { continue }
+        let p: Vec<hemoglyph.vision.Point> = []
+        for q in c { p.push(hemoglyph.vision.Point { x: q.x.to_i64(), y: q.y.to_i64() }) }
+        let grown = hemoglyph.vision.grow(p, hemoglyph.vision.area(c) * 1.5 / hemoglyph.vision.perimeter(c))
+        if grown.len() == 0 { continue }
+        let big = hemoglyph.vision.min_area_rect(grown)
+        if std.f32.min(big.w, big.h) < 5.0 { continue }
+        let b = Box { corners: [hemoglyph.vision.Point { x: 0, y: 0 }; 4], score }
+        let q = big.corners()
+        for j in 0..4u64 {
+            b.corners[j] = hemoglyph.vision.Point { x: scaled(q[j].x, sx, to_w), y: scaled(q[j].y, sy, to_h) }
+        }
+        out.push(b)
+    }
+    reading_order(mut out)
+    out
+}
+
+priv fn scaled(v: f32, by: f64, most: u64) -> i64 {
+    std.num.clamp(std.f64.round_ties_even(v.to_f64() * by).to_i64(), 0, most.to_i64())
+}
+
+/// Sorts from top to bottom, and from left to right where tops are less than 10 pixels apart.
+priv fn reading_order(mut b: Vec<Box>) {
+    b.sort_by { p, q =>
+        let (s, t) = (p.corners[0], q.corners[0])
+        if s.y != t.y { if s.y < t.y { .Less } else { .Greater } } else if s.x != t.x { if s.x < t.x { .Less } else { .Greater } } else { .Equal }
+    }
+    for i in 1..b.len() {
+        let j = i
+        while j > 0 {
+            let (s, t) = (b[j - 1].corners[0], b[j].corners[0])
+            if (t.y - s.y).abs() >= 10 || t.x >= s.x { break }
+            b.swap(j - 1, j)
+            j -= 1
+        }
+    }
+}

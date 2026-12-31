@@ -1,0 +1,78 @@
+namespace hemoglyph.vision
+
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: i64, pub y: i64 }
+
+/// The outlines of all shapes and holes in a mask, in the order `cv2.findContours` returns them with
+/// `RETR_LIST` and `CHAIN_APPROX_SIMPLE`. Pixels where `mask` is not 0 belong to a shape.
+///
+/// This is Suzuki's border following, written to visit pixels in OpenCV's order.
+pub fn contours(mask: [u8], w: u64, h: u64) -> Vec<Vec<Point>> requires mask.len() == w * h {
+    // A copy with an empty border, so neighbours always exist. 1 is an unvisited shape pixel, 2 a
+    // visited one, and -2 a visited one with nothing to its right.
+    let line = w + 2
+    let f: Vec<i8> = Vec.filled(line * (h + 2), 0)
+    for y in 0..h {
+        for x in 0..w { if mask[y * w + x] != 0 { f[(y + 1) * line + x + 1] = 1 } }
+    }
+    let out: Vec<Vec<Point>> = []
+    for y in 1..h + 1 {
+        let before: i8 = 0
+        for x in 1..line {
+            let at = y * line + x
+            let now = f[at]
+            if before == now { continue }
+            if before == 0 && now == 1 { out.push(trace(mut f, line, x, y, false)); before = f[at]; continue }
+            if now == 0 && before >= 1 { out.push(trace(mut f, line, x - 1, y, true)) }
+            before = now
+        }
+    }
+    out.reverse()
+    out
+}
+
+/// Steps right, up-right, up, and so on, anticlockwise.
+const DX: [i64; 8] = [1, 1, 0, -1, -1, -1, 0, 1]
+const DY: [i64; 8] = [0, -1, -1, -1, 0, 1, 1, 1]
+
+priv fn step(at: u64, line: u64, s: u64) -> u64 { (at.to_i64() + DY[s] * line.to_i64() + DX[s]).to_u64() }
+
+/// Follows one border from a pixel on it and marks it as visited.
+priv fn trace(mut f: [i8], line: u64, x: u64, y: u64, hole: bool) -> Vec<Point> {
+    let start = y * line + x
+    let p = Point { x: x.to_i64() - 1, y: y.to_i64() - 1 }
+    let out: Vec<Point> = []
+    let end: u64 = if hole { 0 } else { 4 }
+    let s = end
+    let first = start
+    while true {
+        s = (s + 7) % 8
+        first = step(start, line, s)
+        if f[first] != 0 || s == end { break }
+    }
+    if s == end {
+        // A single pixel.
+        f[start] = -2
+        return [p]
+    }
+    let (at, last) = (start, (s + 4) % 8)
+    while true {
+        let came = s
+        let next = at
+        while true {
+            s += 1
+            next = step(at, line, s % 8)
+            if f[next] != 0 || s >= 15 { break }
+        }
+        s = s % 8
+        // The search passed over the pixel to the right, so that one is empty.
+        if s != 0 && s - 1 < came { f[at] = -2 } else if f[at] == 1 { f[at] = 2 }
+        if s != last { out.push(p) }
+        last = s
+        p = Point { x: p.x + DX[s], y: p.y + DY[s] }
+        if next == start && at == first { break }
+        at = next
+        s = (s + 4) % 8
+    }
+    out
+}

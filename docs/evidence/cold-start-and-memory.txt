@@ -1,0 +1,24 @@
+stage:   8
+title:   cold start and memory, final program
+date:    2026-12-31 02:58:37
+commit:  dc8469f + local changes
+command: tools/baseline/.venv/Scripts/python.exe tools/baseline/final.py cold 7 testdata/images/tiny.png testdata/images/print-en.png testdata/images/photo-zh-1.png testdata/images/photo-en-3.png
+exit:    0
+seconds: 186.67
+---
+| Image | Tool | Launch to finished, ms (range) | Peak memory, MB |
+|---|---|---|---|
+| tiny | Blood | 28 (27 to 30) | 28 |
+| tiny | PaddleOCR, ONNX Runtime | 1,408 (1,376 to 1,422) | 192 |
+| tiny | PaddleOCR, PaddlePaddle | 2,247 (2,226 to 2,285) | 350 |
+| print-en | Blood | 58 (54 to 62) | 45 |
+| print-en | PaddleOCR, ONNX Runtime | 1,421 (1,412 to 1,445) | 235 |
+| print-en | PaddleOCR, PaddlePaddle | 2,624 (2,570 to 2,649) | 446 |
+| photo-zh-1 | Blood | 138 (134 to 161) | 87 |
+| photo-zh-1 | PaddleOCR, ONNX Runtime | 1,642 (1,596 to 1,721) | 321 |
+| photo-zh-1 | PaddleOCR, PaddlePaddle | 3,175 (3,100 to 3,393) | 489 |
+| photo-en-3 | Blood | 427 (420 to 433) | 194 |
+| photo-en-3 | PaddleOCR, ONNX Runtime | 2,309 (2,220 to 2,353) | 439 |
+| photo-en-3 | PaddleOCR, PaddlePaddle | 6,695 (6,440 to 7,114) | 649 |
+
+Blood, all 21 images one after another: peak memory 268 MB

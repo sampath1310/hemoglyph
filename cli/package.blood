@@ -1,0 +1,14 @@
+/// The `hemoglyph` command and MCP server.
+Package {
+    name: "hemoglyph.cli"
+    version: "0.1.0"
+    src: "."
+    entry: "hemoglyph.cli.main"
+    caps: [.Fs, .Stdio, .Process, .Env, .Scheduler]
+    deps: [
+        Dep { name: "hemoglyph", caps: [.Scheduler] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

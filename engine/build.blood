@@ -1,0 +1,436 @@
+namespace hemoglyph.engine
+
+/// What a layer does, before its weights are arranged for the fast kernels.
+@derive(Copy, Eq, Show)
+enum Kind { Conv, Enlarging, PerChannel, Activation, Add, Multiply, MultiplyPixel, Mean, MaxPool, AveragePool, Repeat, Concat, Softmax }
+
+/// How ONNX sees a value. In memory they are all the same: rows of pixels with their channels together.
+@derive(Copy, Eq, Show)
+enum Form {
+    /// `[1, C, H, W]`
+    Image
+    /// `[1, C, W]`, with a height of 1
+    Line
+    /// `[1, W, C]`, with a height of 1
+    Steps
+}
+
+struct Layer {
+    kind: Kind
+    node: str
+    ins: Vec<u64>
+    out: u64
+    /// Convolution weights, or one factor per channel.
+    weight: Vec<f32>
+    bias: Vec<f32>
+    kh: u64
+    kw: u64
+    spec: hemoglyph.nn.ConvSpec
+    act: hemoglyph.nn.fast.Act
+    /// Whether the last input is added to the result before the activation.
+    adds: bool
+}
+
+@derive(Copy)
+struct Value { id: u64, form: Form }
+
+/// Turns a graph into layers, merging what can be done in one pass.
+struct Builder {
+    layers: Vec<Layer>
+    /// Channels of each value.
+    channels: Vec<u64>
+    /// Values that must have a height of 1.
+    flat: Vec<u64>
+    names: Map<str, Value>
+    weights: Map<str, u64>
+    /// For each name, the name it is another view of.
+    roots: Map<str, str>
+    /// For each root name, the nodes that use its values.
+    users: Map<str, Vec<u64>>
+    /// Nodes already merged into an earlier one.
+    done: Vec<bool>
+}
+
+priv fn is_view(op: str) -> bool { op == "Identity" || op == "Squeeze" || op == "Unsqueeze" || op == "Transpose" }
+
+fn Builder.new(g: hemoglyph.onnx.Graph) -> Builder {
+    let b = Builder { layers: [], channels: [], flat: [], names: Map.new(), weights: Map.new(), roots: Map.new(), users: Map.new(), done: Vec.filled(g.nodes.len(), false) }
+    for i in 0..g.weights.len() { b.weights.insert(g.weights[i].name.clone(), i) }
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if is_view(n.op) && n.inputs.len() > 0 && n.outputs.len() > 0 {
+            let r = b.root(n.inputs[0])
+            b.roots.insert(n.outputs[0].clone(), move r)
+            continue
+        }
+        for name in n.inputs {
+            let r = b.root(name)
+            let list = (try b.users.get(r)) .ok() ?? []
+            if !list.contains(i) { list.push(i) }
+            b.users.insert(move r, move list)
+        }
+    }
+    // The model's output counts as one more user, so nothing is merged past it.
+    for name in g.outputs {
+        let r = b.root(name)
+        let list = (try b.users.get(r)).ok() ?? []
+        list.push(g.nodes.len())
+        b.users.insert(move r, move list)
+    }
+    b
+}
+
+priv fn Builder.root(b: Builder, name: str) -> str { (try b.roots.get(name)).ok() ?? name.clone() }
+
+priv fn Builder.users_of(b: Builder, name: str) -> Vec<u64> { (try b.users.get(b.root(name))).ok() ?? [] }
+
+/// The only node that uses `name`, if there is just one and it is an `op`.
+priv fn Builder.sole(b: Builder, g: hemoglyph.onnx.Graph, name: str, op: str) -> Option<u64> {
+    let u = b.users_of(name)
+    if u.len() == 1 && u[0] < g.nodes.len() && g.nodes[u[0]].op == op { .Some(u[0]) } else { .None }
+}
+
+priv fn Builder.constant(b: Builder, g: hemoglyph.onnx.Graph, name: str) -> Option<hemoglyph.nn.Tensor> {
+    match try b.weights.get(name) { .Ok(i) => .Some(g.weights[i].tensor.clone()), .Err(_) => .None }
+}
+
+/// The value of a weight that holds a single number.
+priv fn Builder.number(b: Builder, g: hemoglyph.onnx.Graph, name: str) -> Option<f32> {
+    match b.constant(g, name) { .Some(t) => if t.data.len() == 1 { .Some(t.data[0]) } else { .None }, .None => .None }
+}
+
+priv fn near(a: Option<f32>, b: f32) -> bool { match a { .Some(v) => (v - b).abs() < 0.00001, .None => false } }
+
+fn Builder.value(b: Builder, n: hemoglyph.onnx.Node, at: u64) -> Value fails { Error } {
+    if at >= n.inputs.len() { fail unsupported(n.name, "too few inputs") }
+    match try b.names.get(n.inputs[at]) { .Ok(v) => v, .Err(_) => fail unsupported(n.name, "input '${n.inputs[at]}' isn't a computed value") }
+}
+
+priv fn Builder.weight(b: Builder, g: hemoglyph.onnx.Graph, n: hemoglyph.onnx.Node, at: u64) -> hemoglyph.nn.Tensor fails { Error } {
+    if at >= n.inputs.len() { fail unsupported(n.name, "too few inputs") }
+    let .Some(t) = b.constant(g, n.inputs[at]) else { fail unsupported(n.name, "input '${n.inputs[at]}' must be a weight") }
+    t
+}
+
+/// Adds a layer and names its output.
+priv fn Builder.push(mut b: Builder, n: hemoglyph.onnx.Node, kind: Kind, move ins: Vec<u64>, channels: u64, form: Form) -> u64 {
+    let id = b.channels.len()
+    b.channels.push(channels)
+    b.layers.push(Layer { kind, node: n.name.clone(), ins, out: id, weight: [], bias: [], kh: 1, kw: 1, spec: hemoglyph.nn.ConvSpec {}, act: .None, adds: false })
+    b.names.insert(n.outputs[0].clone(), Value { id, form })
+    b.layers.len() - 1
+}
+
+/// The layer that makes `name`, if more work can be merged into it: it has weights, no activation
+/// yet, and nobody else needs its plain output.
+priv fn Builder.open_layer(b: Builder, name: str, id: u64, users: u64) -> Option<u64> {
+    if b.users_of(name).len() != users { return .None }
+    for i in 0..b.layers.len() {
+        let l = b.layers[i]
+        if l.out == id && l.act == .None && (l.kind == .Conv || l.kind == .Enlarging || l.kind == .PerChannel) { return .Some(i) }
+    }
+    .None
+}
+
+/// Follows input `at` of node `n` with an activation. `users` is how many nodes it replaces that read the input.
+priv fn Builder.activate(mut b: Builder, n: hemoglyph.onnx.Node, at: u64, act: hemoglyph.nn.fast.Act, users: u64, output: str) fails { Error } {
+    let v = b.value(n, at)?
+    match b.open_layer(n.inputs[at], v.id, users) {
+        .Some(i) => { b.layers[i].act = act; b.names.insert(output.clone(), v) },
+        .None => {
+            let i = b.push(n, .Activation, [v.id], b.channels[v.id], v.form)
+            b.layers[i].act = act
+            let id = b.layers[i].out
+            b.names.insert(output.clone(), Value { id, form: v.form })
+        },
+    }
+}
+
+/// Multiplies input `at` by `scale` and adds `shift`, each one number or one per channel.
+priv fn Builder.adjust(mut b: Builder, n: hemoglyph.onnx.Node, at: u64, scale: [f32], shift: [f32]) fails { Error } {
+    let v = b.value(n, at)?
+    let c = b.channels[v.id]
+    if (scale.len() != 1 && scale.len() != c) || (shift.len() != 1 && shift.len() != c) { fail unsupported(n.name, "weights that don't match the channels") }
+    let i = match b.open_layer(n.inputs[at], v.id, 1) {
+        .Some(i) => { b.names.insert(n.outputs[0].clone(), v); i },
+        .None => {
+            let i = b.push(n, .PerChannel, [v.id], c, v.form)
+            b.layers[i].weight = Vec.filled(c, 1.0)
+            i
+        },
+    }
+    if b.layers[i].bias.len() == 0 { b.layers[i].bias = Vec.filled(c, 0.0) }
+    let l = b.layers[i].weight.len()
+    let kind = b.layers[i].kind
+    let k = b.layers[i].kh * b.layers[i].kw
+    for ch in 0..c {
+        let m = scale[if scale.len() == 1 { 0 } else { ch }]
+        b.layers[i].bias[ch] = b.layers[i].bias[ch] * m + shift[if shift.len() == 1 { 0 } else { ch }]
+        if m == 1.0 { continue }
+        if kind == .Enlarging {
+            // [C, O, KH, KW]: this channel's weights are spread out.
+            let from = ch * k
+            while from < l { for j in from..from + k { b.layers[i].weight[j] = b.layers[i].weight[j] * m }; from += c * k }
+        } else { for j in ch * (l / c)..(ch + 1) * (l / c) { b.layers[i].weight[j] = b.layers[i].weight[j] * m } }
+    }
+}
+
+/// Whether a weight lines up with the channels of a value (or is a single number).
+priv fn per_channel_shape(dims: [u64], form: Form) -> bool {
+    let n: u64 = 1
+    for d in dims { n *= d }
+    if n == 1 { return true }
+    let rank = dims.len()
+    match form {
+        .Image => rank >= 3 && dims[rank - 1] == 1 && dims[rank - 2] == 1 && dims[rank - 3] == n,
+        .Line => rank >= 2 && dims[rank - 1] == 1 && dims[rank - 2] == n,
+        .Steps => dims[rank - 1] == n,
+    }
+}
+
+fn Builder.node(mut b: Builder, g: hemoglyph.onnx.Graph, i: u64) fails { Error } {
+    let n = g.nodes[i]
+    if b.done[i] { return }
+    if n.outputs.len() == 0 || n.inputs.len() == 0 { fail unsupported(n.name, "no inputs or outputs") }
+    match n.op {
+        "Identity" => { let v = b.value(n, 0)?; b.names.insert(n.outputs[0].clone(), v) },
+        "Squeeze" | "Unsqueeze" => {
+            let v = b.value(n, 0)?
+            let (from, to) = if n.op == "Squeeze" { (Form.Image, Form.Line) } else { (Form.Line, Form.Image) }
+            if v.form != from || n.ints("axes") != [2] { fail unsupported(n.name, "${n.op} over these axes") }
+            b.flat.push(v.id)
+            b.names.insert(n.outputs[0].clone(), Value { id: v.id, form: to })
+        },
+        "Transpose" => {
+            let v = b.value(n, 0)?
+            if v.form == .Image || n.ints("perm") != [0, 2, 1] { fail unsupported(n.name, "this transpose order") }
+            b.names.insert(n.outputs[0].clone(), Value { id: v.id, form: if v.form == .Line { .Steps } else { .Line } })
+        },
+        "Relu" => b.activate(n, 0, .Relu, 1, n.outputs[0])?,
+        "Sigmoid" => b.activate(n, 0, .Sigmoid, 1, n.outputs[0])?,
+        "Erf" => b.activate(n, 0, .Erf, 1, n.outputs[0])?,
+        "HardSigmoid" => {
+            let (alpha, beta) = (n.float("alpha", 0.2), n.float("beta", 0.5))
+            if b.sole(g, n.outputs[0], "Mul") is .Some(m) {
+                let k = g.nodes[m]
+                if k.inputs.len() == 2 && other(b, k, n.outputs[0]) == .Some(b.root(n.inputs[0])) {
+                    b.done[m] = true
+                    b.activate(n, 0, .HardSwish { alpha, beta }, 2, k.outputs[0])?
+                    return
+                }
+            }
+            b.activate(n, 0, .HardSigmoid { alpha, beta }, 1, n.outputs[0])?
+        },
+        "Div" => {
+            if b.gelu(g, i) is .Some(last) { b.activate(n, 0, .Gelu, 2, g.nodes[last].outputs[0])?; return }
+            let w = b.weight(g, n, 1)?
+            if !per_channel_shape(w.dims, b.value(n, 0)?.form) { fail unsupported(n.name, "division by this shape") }
+            let inverse: Vec<f32> = []
+            for v in w.data { inverse.push(1.0 / v) }
+            b.adjust(n, 0, inverse, [0.0])?
+        },
+        "Add" | "Mul" => {
+            if n.inputs.len() != 2 { fail unsupported(n.name, "${n.op} needs two inputs") }
+            for side in 0..2u64 {
+                let .Some(w) = b.constant(g, n.inputs[side]) else { continue }
+                if !per_channel_shape(w.dims, b.value(n, 1 - side)?.form) { fail unsupported(n.name, "${n.op} with a weight of this shape") }
+                if n.op == "Add" { b.adjust(n, 1 - side, [1.0], w.data)? } else { b.adjust(n, 1 - side, w.data, [0.0])? }
+                return
+            }
+            let (p, q) = (b.value(n, 0)?, b.value(n, 1)?)
+            let c = b.channels[p.id]
+            if c != b.channels[q.id] || p.form != q.form { fail unsupported(n.name, "${n.op} of different shapes") }
+            if n.op == "Add" { let _ = b.push(n, .Add, [p.id, q.id], c, p.form); return }
+            // Which side is a single pixel is known from the layer that made it.
+            let (sp, sq) = (b.single(p.id), b.single(q.id))
+            if sp == sq { let _ = b.push(n, .Multiply, [p.id, q.id], c, p.form) }
+            else if sq { let _ = b.push(n, .MultiplyPixel, [p.id, q.id], c, p.form) }
+            else { let _ = b.push(n, .MultiplyPixel, [q.id, p.id], c, p.form) }
+        },
+        "MatMul" => {
+            let v = b.value(n, 0)?
+            let w = b.weight(g, n, 1)?
+            let c = b.channels[v.id]
+            if v.form != .Steps || w.dims.len() != 2 || w.dims[0] != c { fail unsupported(n.name, "this matrix shape") }
+            let o = w.dims[1]
+            let l = b.push(n, .Conv, [v.id], o, .Steps)
+            let t: Vec<f32> = Vec.filled(o * c, 0.0)
+            for r in 0..c { for k in 0..o { t[k * c + r] = w.data[r * o + k] } }
+            b.layers[l].weight = move t
+        },
+        "Conv" => {
+            let v = b.value(n, 0)?
+            let w = b.weight(g, n, 1)?
+            if v.form != .Image || w.dims.len() != 4 { fail unsupported(n.name, "a convolution that isn't 2D") }
+            let (o, c, kh, kw) = (w.dims[0], b.channels[v.id], w.dims[2], w.dims[3])
+            let spec = window(n, kh, kw, kh, kw)?
+            if n.text("auto_pad") == "SAME_UPPER" && (spec.stride_h != 1 || spec.stride_w != 1) { fail unsupported(n.name, "SAME_UPPER with a stride") }
+            if spec.groups != 1 && (spec.groups != c || o != c) { fail unsupported(n.name, "this number of groups") }
+            if w.dims[1] * spec.groups != c || kh == 0 || kw == 0 { fail unsupported(n.name, "weights that don't match the channels") }
+            let l = b.push(n, .Conv, [v.id], o, .Image)
+            b.layers[l].kh = kh
+            b.layers[l].kw = kw
+            b.layers[l].spec = spec
+            if n.inputs.len() > 2 {
+                let bias = b.weight(g, n, 2)?
+                if bias.data.len() != o { fail unsupported(n.name, "a bias of the wrong length") }
+                b.layers[l].bias = bias.data.clone()
+            }
+            b.layers[l].weight = w.data.clone()
+        },
+        "ConvTranspose" => {
+            let v = b.value(n, 0)?
+            let w = b.weight(g, n, 1)?
+            if v.form != .Image || w.dims.len() != 4 || w.dims[0] != b.channels[v.id] || n.inputs.len() > 2 { fail unsupported(n.name, "this transposed convolution") }
+            let spec = window(n, 1, 1, 1, 1)?
+            if spec.groups != 1 || spec.pad_top + spec.pad_left + spec.pad_bottom + spec.pad_right != 0 || spec.stride_h != w.dims[2] || spec.stride_w != w.dims[3] { fail unsupported(n.name, "a transposed convolution whose stride isn't its kernel size") }
+            let l = b.push(n, .Enlarging, [v.id], w.dims[1], .Image)
+            b.layers[l].kh = w.dims[2]
+            b.layers[l].kw = w.dims[3]
+            b.layers[l].weight = w.data.clone()
+        },
+        "GlobalAveragePool" | "ReduceMean" => {
+            let v = b.value(n, 0)?
+            if v.form != .Image || (n.op == "ReduceMean" && (n.ints("axes") != [2, 3] || n.int("keepdims", 1) != 1)) { fail unsupported(n.name, "a mean over these axes") }
+            let _ = b.push(n, .Mean, [v.id], b.channels[v.id], .Image)
+        },
+        "MaxPool" | "AveragePool" => {
+            let v = b.value(n, 0)?
+            let k = n.ints("kernel_shape")
+            if v.form != .Image || k.len() != 2 || k[0] < 1 || k[1] < 1 { fail unsupported(n.name, "this pooling window") }
+            let (kh, kw) = (k[0].to_u64(), k[1].to_u64())
+            let spec = window(n, kh, kw, kh, kw)?
+            if n.text("auto_pad") == "SAME_UPPER" && (spec.stride_h != 1 || spec.stride_w != 1) { fail unsupported(n.name, "SAME_UPPER with a stride") }
+            if spec.pad_top >= kh || spec.pad_bottom >= kh || spec.pad_left >= kw || spec.pad_right >= kw || n.int("count_include_pad", 0) != 0 { fail unsupported(n.name, "this pooling padding") }
+            let l = b.push(n, if n.op == "MaxPool" { .MaxPool } else { .AveragePool }, [v.id], b.channels[v.id], .Image)
+            b.layers[l].kh = kh
+            b.layers[l].kw = kw
+            b.layers[l].spec = spec
+        },
+        "Resize" => {
+            let v = b.value(n, 0)?
+            let (sh, sw) = scales(n, b.weight(g, n, 2)?.data)?
+            if v.form != .Image { fail unsupported(n.name, "resizing this shape") }
+            let l = b.push(n, .Repeat, [v.id], b.channels[v.id], .Image)
+            b.layers[l].kh = sh
+            b.layers[l].kw = sw
+        },
+        "Concat" => {
+            let (ins, c) = (Vec.new<u64>(), 0u64)
+            for k in 0..n.inputs.len() {
+                let v = b.value(n, k)?
+                if v.form != .Image || n.int("axis", 0) != 1 { fail unsupported(n.name, "joining along this axis") }
+                ins.push(v.id)
+                c += b.channels[v.id]
+            }
+            let _ = b.push(n, .Concat, move ins, c, .Image)
+        },
+        "BatchNormalization" => {
+            let v = b.value(n, 0)?
+            let (scale, shift, mean, variance) = (b.weight(g, n, 1)?, b.weight(g, n, 2)?, b.weight(g, n, 3)?, b.weight(g, n, 4)?)
+            let c = b.channels[v.id]
+            if v.form == .Steps || scale.data.len() != c || shift.data.len() != c || mean.data.len() != c || variance.data.len() != c { fail unsupported(n.name, "normalisation that doesn't match the channels") }
+            let (m, a) = (Vec.new<f32>(), Vec.new<f32>())
+            for ch in 0..c {
+                let k = scale.data[ch] / std.f32.sqrt(variance.data[ch] + n.float("epsilon", 0.00001))
+                m.push(k)
+                a.push(shift.data[ch] - mean.data[ch] * k)
+            }
+            b.adjust(n, 0, m, a)?
+        },
+        "Softmax" => {
+            let v = b.value(n, 0)?
+            if v.form != .Steps || axis(n, 3, if g.opset < 13 { 1 } else { -1 })? != 2 { fail unsupported(n.name, "softmax over this axis") }
+            let _ = b.push(n, .Softmax, [v.id], b.channels[v.id], .Steps)
+        },
+        _ => fail unsupported(n.name, "operation '${n.op}'"),
+    }
+}
+
+/// The root of a two-input node's other input.
+priv fn other(b: Builder, k: hemoglyph.onnx.Node, name: str) -> Option<str> {
+    let (p, q, r) = (b.root(k.inputs[0]), b.root(k.inputs[1]), b.root(name))
+    if p == r { .Some(q) } else if q == r { .Some(p) } else { .None }
+}
+
+/// Whether a value is always one pixel: a mean, or something computed from one by 1x1 layers.
+priv fn Builder.single(b: Builder, id: u64) -> bool {
+    for l in b.layers {
+        if l.out != id { continue }
+        return match l.kind {
+            .Mean => true,
+            .Conv => l.kh == 1 && l.kw == 1 && b.single(l.ins[0]),
+            .PerChannel | .Activation => b.single(l.ins[0]),
+            _ => false,
+        }
+    }
+    false
+}
+
+/// Recognises GELU written as `x * (erf(x / sqrt 2) + 1) * 0.5`, starting at its division. Marks
+/// the nodes it covers and returns the last.
+priv fn Builder.gelu(mut b: Builder, g: hemoglyph.onnx.Graph, i: u64) -> Option<u64> {
+    let n = g.nodes[i]
+    if n.inputs.len() != 2 || !near(b.number(g, n.inputs[1]), 1.4142135) { return .None }
+    let .Some(e) = b.sole(g, n.outputs[0], "Erf") else { return .None }
+    let .Some(a) = b.sole(g, g.nodes[e].outputs[0], "Add") else { return .None }
+    let .Some(m) = b.sole(g, g.nodes[a].outputs[0], "Mul") else { return .None }
+    let .Some(h) = b.sole(g, g.nodes[m].outputs[0], "Mul") else { return .None }
+    let plus = other(b, g.nodes[a], g.nodes[e].outputs[0]) ?? ""
+    let half = other(b, g.nodes[h], g.nodes[m].outputs[0]) ?? ""
+    if !near(b.number(g, plus), 1.0) || !near(b.number(g, half), 0.5) { return .None }
+    if other(b, g.nodes[m], g.nodes[a].outputs[0]) != .Some(b.root(n.inputs[0])) { return .None }
+    for k in [e, a, m, h] { b.done[k] = true }
+    .Some(h)
+}
+
+/// Lets dense convolutions read joined images separately, where nothing else needs them joined.
+fn Builder.skip_joins(mut b: Builder, output: u64) {
+    let kept: Vec<Layer> = []
+    for i in 0..b.layers.len() {
+        let l = b.layers[i].clone()
+        if l.kind == .Concat && l.out != output {
+            let (users, last) = (0u64, 0u64)
+            for j in i + 1..b.layers.len() { if b.layers[j].ins.contains(l.out) { users += 1; last = j } }
+            let u = b.layers[last]
+            if users == 1 && u.kind == .Conv && u.spec.groups == 1 && u.kh * u.kw > 1 && u.ins.len() == 1 {
+                b.layers[last].ins = l.ins.clone()
+                continue
+            }
+        }
+        kept.push(move l)
+    }
+    b.layers = move kept
+}
+
+/// Moves an addition into the convolution that makes one of its sides, so that a separate pass over
+/// both isn't needed.
+fn Builder.join_adds(mut b: Builder, output: u64) {
+    let i: u64 = 0
+    while i < b.layers.len() {
+        let a = b.layers[i].clone()
+        i += 1
+        if a.kind != .Add || a.ins[0] == a.ins[1] { continue }
+        for side in [1u64, 0] {
+            let (made, other) = (a.ins[side], a.ins[1 - side])
+            if made == output || b.channels[made] != b.channels[other] { continue }
+            let (at, users, ready) = (b.layers.len(), 0u64, other == 0)
+            for j in 0..b.layers.len() {
+                if b.layers[j].out == made { at = j }
+                if b.layers[j].ins.contains(made) { users += 1 }
+                if b.layers[j].out == other && at == b.layers.len() { ready = true }
+            }
+            if at >= i || !ready || users != 1 { continue }
+            let l = b.layers[at]
+            let plain = l.kh == 1 && l.kw == 1 && l.spec == hemoglyph.nn.ConvSpec {}
+            if l.kind != .Conv || l.act != .None || l.adds || l.ins.len() != 1 || !(plain || l.spec.groups != 1) { continue }
+            b.layers[at].ins.push(other)
+            b.layers[at].out = a.out
+            b.layers[at].act = a.act
+            b.layers[at].adds = true
+            let _ = try b.layers.remove(i - 1)
+            i -= 1
+            break
+        }
+    }
+}

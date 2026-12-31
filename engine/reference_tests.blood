@@ -1,0 +1,34 @@
+namespace hemoglyph.engine
+
+priv fn cases() -> Vec<str> {
+    ["conv_3x3_stride2_relu", "conv_3x3_odd_channels", "conv_2x2_same_upper", "conv_1x1", "conv_grouped_5x5",
+     "conv_grouped_stride21_gelu", "value_used_twice", "conv_add_bias_gelu", "batch_norm_alone", "squeeze_excite_reducemean",
+     "squeeze_excite_globalaveragepool", "unary", "max_pool_concat", "concat_odd_channels", "concat_into_conv", "resize_add", "detection_end", "recognition_end"]
+}
+
+priv fn tensor(path: str) -> hemoglyph.nn.Tensor needs { std.sys.Fs } fails { std.sys.IoError, hemoglyph.testkit.BadTensor } {
+    hemoglyph.testkit.read_t32(std.sys.Fs.read(path)?)?
+}
+
+test "reference operations match ONNX Runtime" {
+    provide { std.sys.Host } {
+        for name in cases() {
+            let g = hemoglyph.onnx.parse(std.sys.Fs.read("testdata/ops/$name.onnx")?)?
+            let got = reference(g, tensor("testdata/ops/$name.in.t32")?)?
+            let want = tensor("testdata/ops/$name.out.t32")?
+            assert got.dims == want.dims
+            assert hemoglyph.testkit.close(got.data, want.data, 0.00002, 0.0001)
+        }
+    }
+}
+
+test "models with unknown operations are refused by name" {
+    provide { std.sys.Host } {
+        let g = hemoglyph.onnx.parse(std.sys.Fs.read("testdata/ops/conv_1x1.onnx")?)?
+        g.nodes[0].op = "Lstm"
+        match try reference(g, tensor("testdata/ops/conv_1x1.in.t32")?) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.text().contains("Lstm") && e.text().contains("Conv_"),
+        }
+    }
+}

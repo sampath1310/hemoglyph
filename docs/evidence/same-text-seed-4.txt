@@ -1,0 +1,16 @@
+stage:   7.5
+title:   100 more new images compared with PaddleOCR, seed 4, renamed program
+date:    2026-12-31 02:36:37
+commit:  d2ddd01 + local changes
+command: tools/baseline/.venv/Scripts/python.exe tools/baseline/compare_new.py 4 100
+exit:    0
+seconds: 32.42
+---
+0070: corners off by up to 2
+seed 4: 100 images, 1659 lines
+same text: 1659 of 1659 lines
+images with different boxes: 1
+images identical in every way: 99 of 100
+largest score difference: 0.002493
+time, loading included for the Blood tool only: 8.4 s and 15.0 s
+images are in ~\AppData\Local\Temp\hemoglyph-new-wyhxyme6

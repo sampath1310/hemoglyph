@@ -1,0 +1,176 @@
+/// Runs ONNX models.
+namespace hemoglyph.engine
+
+pub enum Error {
+    /// An operation, or a setting of one, that this project doesn't support.
+    Unsupported { node: str, what: str }
+    /// The input or a layer has a size that can't be processed.
+    Shape { node: str, what: str }
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Unsupported { node, what } => "the model isn't supported: $what (at '$node')",
+        .Shape { node, what } => "the model can't process this input: $what (at '$node')",
+    }
+}
+
+priv fn unsupported(node: str, what: str) -> Error { Error.Unsupported { node: node.clone(), what: what.clone() } }
+
+priv fn misfit(node: str, what: str) -> Error { Error.Shape { node: node.clone(), what: what.clone() } }
+
+/// Stride and padding of a convolution or pooling node for an input of `h` by `w`.
+pub fn window(n: hemoglyph.onnx.Node, h: u64, w: u64, kh: u64, kw: u64) -> hemoglyph.nn.ConvSpec fails { Error } {
+    for d in n.ints("dilations") { if d != 1 { fail unsupported(n.name, "dilation") } }
+    if n.int("ceil_mode", 0) != 0 { fail unsupported(n.name, "ceil_mode") }
+    let (s, p) = (n.ints("strides"), n.ints("pads"))
+    let spec = hemoglyph.nn.ConvSpec {}
+    if s.len() == 2 && s[0] > 0 && s[1] > 0 { spec.stride_h = s[0].to_u64(); spec.stride_w = s[1].to_u64() }
+    else if s.len() != 0 { fail unsupported(n.name, "strides") }
+    let g = n.int("group", 1)
+    if g < 1 { fail unsupported(n.name, "group count") }
+    spec.groups = g.to_u64()
+    match n.text("auto_pad") {
+        "" | "NOTSET" => {
+            if p.len() == 4 {
+                for v in p { if v < 0 { fail unsupported(n.name, "negative padding") } }
+                spec.pad_top = p[0].to_u64()
+                spec.pad_left = p[1].to_u64()
+                spec.pad_bottom = p[2].to_u64()
+                spec.pad_right = p[3].to_u64()
+            } else if p.len() != 0 { fail unsupported(n.name, "padding") }
+        },
+        "SAME_UPPER" => {
+            let (ph, pw) = (same_padding(h, kh, spec.stride_h), same_padding(w, kw, spec.stride_w))
+            spec.pad_top = ph / 2
+            spec.pad_bottom = ph - ph / 2
+            spec.pad_left = pw / 2
+            spec.pad_right = pw - pw / 2
+        },
+        _ => fail unsupported(n.name, "auto_pad"),
+    }
+    spec
+}
+
+priv fn same_padding(len: u64, kernel: u64, stride: u64) -> u64 {
+    if len == 0 { return 0 }
+    let need = ((len + stride - 1) / stride - 1) * stride + kernel
+    if need > len { need - len } else { 0 }
+}
+
+/// Runs a model with the plain reference operations and returns its first output. Slow: for checks only.
+pub fn reference(g: hemoglyph.onnx.Graph, x: hemoglyph.nn.Tensor) -> hemoglyph.nn.Tensor fails { Error } {
+    if g.inputs.len() != 1 || g.outputs.len() == 0 { fail unsupported("inputs", "a model must have one input and an output") }
+    let values: Map<str, hemoglyph.nn.Tensor> = Map.new()
+    for w in g.weights { values.insert(w.name.clone(), w.tensor.clone()) }
+    values.insert(g.inputs[0].clone(), x.clone())
+    for n in g.nodes {
+        let args: Vec<hemoglyph.nn.Tensor> = []
+        for name in n.inputs {
+            if name == "" { args.push(hemoglyph.nn.Tensor { dims: [0], data: [] }); continue }
+            let .Ok(t) = try values.get(name) else { fail unsupported(n.name, "missing value '$name'") }
+            args.push(t)
+        }
+        let out = step(n, args, g.opset) catch { hemoglyph.nn.ShapeError { what } => fail misfit(n.name, what), _ => ? }
+        if n.outputs.len() > 0 { values.insert(n.outputs[0].clone(), move out) }
+    }
+    let .Ok(t) = try values.get(g.outputs[0]) else { fail unsupported("outputs", "missing output") }
+    t
+}
+
+priv fn step(n: hemoglyph.onnx.Node, a: [hemoglyph.nn.Tensor], opset: i64) -> hemoglyph.nn.Tensor fails { Error, hemoglyph.nn.ShapeError } {
+    let need: u64 = match n.op { "Add" | "Mul" | "Div" | "Conv" | "ConvTranspose" | "MatMul" => 2, "Resize" => 3, "BatchNormalization" => 5, _ => 1 }
+    if a.len() < need { fail unsupported(n.name, "too few inputs") }
+    match n.op {
+        "Identity" => a[0].clone(),
+        "Relu" => hemoglyph.nn.ref.map(a[0]) { v => if v > 0.0 { v } else { 0.0 } },
+        "Sigmoid" => hemoglyph.nn.ref.map(a[0]) { v => 1.0 / (1.0 + std.f32.exp(-v)) },
+        "Erf" => hemoglyph.nn.ref.map(a[0]) { v => std.f32.erf(v) },
+        "HardSigmoid" => {
+            let (alpha, beta) = (n.float("alpha", 0.2), n.float("beta", 0.5))
+            hemoglyph.nn.ref.map(a[0]) { v => std.f32.clamp(alpha * v + beta, 0.0, 1.0) }
+        },
+        "Add" => hemoglyph.nn.ref.zip(a[0], a[1]) { p, q => p + q }?,
+        "Mul" => hemoglyph.nn.ref.zip(a[0], a[1]) { p, q => p * q }?,
+        "Div" => hemoglyph.nn.ref.zip(a[0], a[1]) { p, q => p / q }?,
+        "Conv" => {
+            let x = image(n, a[0])?
+            let w = image(n, a[1])?
+            let spec = window(n, x.dims[2], x.dims[3], w.dims[2], w.dims[3])?
+            let none: Vec<f32> = []
+            hemoglyph.nn.ref.conv(x, w, if a.len() > 2 { a[2].data } else { none }, spec)?
+        },
+        "ConvTranspose" => {
+            let x = image(n, a[0])?
+            let spec = window(n, x.dims[2], x.dims[3], 1, 1)?
+            if a.len() > 2 || spec.groups != 1 || spec.pad_top + spec.pad_left + spec.pad_bottom + spec.pad_right != 0 { fail unsupported(n.name, "transposed convolution settings") }
+            hemoglyph.nn.ref.conv_transpose(x, a[1], spec.stride_h, spec.stride_w)?
+        },
+        "GlobalAveragePool" => hemoglyph.nn.ref.mean_hw(a[0])?,
+        "ReduceMean" => {
+            if n.ints("axes") != [2, 3] || n.int("keepdims", 1) != 1 { fail unsupported(n.name, "mean over these axes") }
+            hemoglyph.nn.ref.mean_hw(a[0])?
+        },
+        "MaxPool" | "AveragePool" => {
+            let k = n.ints("kernel_shape")
+            if k.len() != 2 || k[0] < 1 || k[1] < 1 { fail unsupported(n.name, "pooling window") }
+            let x = image(n, a[0])?
+            let (kh, kw) = (k[0].to_u64(), k[1].to_u64())
+            hemoglyph.nn.ref.pool(x, kh, kw, window(n, x.dims[2], x.dims[3], kh, kw)?, n.op == "AveragePool")?
+        },
+        "Resize" => {
+            let (sh, sw) = scales(n, a[2].data)?
+            hemoglyph.nn.ref.enlarge(a[0], sh, sw)?
+        },
+        "Concat" => hemoglyph.nn.ref.concat(a, axis(n, a[0].dims.len(), 0)?)?,
+        "BatchNormalization" => hemoglyph.nn.ref.batch_norm(a[0], a[1].data, a[2].data, a[3].data, a[4].data, n.float("epsilon", 0.00001))?,
+        "MatMul" => hemoglyph.nn.ref.matmul(a[0], a[1])?,
+        "Softmax" => {
+            let rank = a[0].dims.len()
+            if axis(n, rank, if opset < 13 { 1 } else { -1 })? + 1 != rank { fail unsupported(n.name, "softmax over this axis") }
+            hemoglyph.nn.ref.softmax(a[0])?
+        },
+        "Transpose" => {
+            let perm: Vec<u64> = []
+            for p in n.ints("perm") { if p < 0 { fail unsupported(n.name, "transpose order") }; perm.push(p.to_u64()) }
+            hemoglyph.nn.ref.transpose(a[0], perm)?
+        },
+        "Squeeze" => {
+            let (drop, dims) = (n.ints("axes"), Vec.new<u64>())
+            for i in 0..a[0].dims.len() {
+                if !drop.contains(i.to_i64()) { dims.push(a[0].dims[i]) }
+                else if a[0].dims[i] != 1 { fail hemoglyph.nn.ShapeError { what: "only a dimension of length 1 can be removed" } }
+            }
+            hemoglyph.nn.Tensor.new(move dims, a[0].data.clone())?
+        },
+        "Unsqueeze" => {
+            let add = n.ints("axes")
+            let (dims, at) = (Vec.new<u64>(), 0u64)
+            for i in 0..a[0].dims.len() + add.len() {
+                if add.contains(i.to_i64()) || at >= a[0].dims.len() { dims.push(1) } else { dims.push(a[0].dims[at]); at += 1 }
+            }
+            hemoglyph.nn.Tensor.new(move dims, a[0].data.clone())?
+        },
+        _ => fail unsupported(n.name, "operation '${n.op}'"),
+    }
+}
+
+priv fn image(n: hemoglyph.onnx.Node, x: hemoglyph.nn.Tensor) -> view hemoglyph.nn.Tensor fails { Error } {
+    if x.dims.len() != 4 { fail misfit(n.name, "4 dimensions are needed") }
+    x
+}
+
+/// The `axis` setting as a dimension number; negative values count from the end.
+pub fn axis(n: hemoglyph.onnx.Node, rank: u64, missing: i64) -> u64 fails { Error } {
+    let v = n.int("axis", missing)
+    let at = if v < 0 { v + rank.to_i64() } else { v }
+    if at < 0 || at >= rank.to_i64() { fail unsupported(n.name, "axis $v") }
+    at.to_u64()
+}
+
+/// Whole-number height and width factors of a nearest-neighbour Resize.
+pub fn scales(n: hemoglyph.onnx.Node, s: [f32]) -> (u64, u64) fails { Error } {
+    if n.text("mode") != "nearest" || n.text("coordinate_transformation_mode") != "asymmetric" || n.text("nearest_mode") != "floor" { fail unsupported(n.name, "resize mode") }
+    if s.len() != 4 || s[0] != 1.0 || s[1] != 1.0 || s[2] < 1.0 || s[3] < 1.0 || s[2] > 64.0 || s[3] > 64.0 || s[2] != std.f32.floor(s[2]) || s[3] != std.f32.floor(s[3]) { fail unsupported(n.name, "resize factors") }
+    (s[2].to_u64(), s[3].to_u64())
+}

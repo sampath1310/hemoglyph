@@ -1,0 +1,2 @@
+{"date":"2026-12-30","why":"Keep the weights of every 1x1 convolution in the fastest cache, not only those of large ones","verdict":"no_gain","note":"Timed by hand in two alternating rounds, before evolve.py existed"}
+{"date":"2026-12-30","why":"A more exact GELU, based on the exponential function","verdict":"worse","losses":["speed"],"note":"About 4.5% slower, and the models' overall error barely changed. Timed by hand, before evolve.py existed"}

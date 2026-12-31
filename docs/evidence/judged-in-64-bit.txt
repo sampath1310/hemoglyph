@@ -1,0 +1,31 @@
+stage:   7.3
+title:   64-bit judgement, all seven differing images, final program
+date:    2026-12-30 21:41:52
+commit:  1692a5a + local changes
+command: tools/baseline/.venv/Scripts/python.exe tools/baseline/judge.py --texts ~/AppData/Local/Temp/ocr-new-hot2zmr4/0167.png ~/AppData/Local/Temp/ocr-new-jfkx3r75/0054.png ~/AppData/Local/Temp/ocr-new-jfkx3r75/0139.png ~/AppData/Local/Temp/ocr-new-jfkx3r75/0402.png ~/AppData/Local/Temp/ocr-new-jfkx3r75/0456.png ~/AppData/Local/Temp/ocr-new-vygdhnnb/0007.png ~/AppData/Local/Temp/ocr-new-vygdhnnb/0146.png
+exit:    0
+seconds: 39.06
+---
+INFO: Could not find files for the given pattern(s).
+D:\Projects\BloodLanguage\OCR\tools\baseline\.venv\Lib\site-packages\paddle\utils\cpp_extension\extension_utils.py:718: UserWarning: No ccache found. Please be aware that recompiling all source files may be required. You can download and install ccache from: https://github.com/ccache/ccache/blob/master/doc/INSTALL.md
+  warnings.warn(warning_message)
+0167: 63 lines in 64-bit. ONNX Runtime differs; Blood gives exactly the same
+    ONNX Runtime only: ([[0, 496], [652, 283], [661, 311], [2, 523]], 'about and applications to new federal assistance in the CARES Act.')
+    missing from ONNX Runtime: ([[0, 496], [652, 283], [661, 310], [2, 523]], 'about and applications to new federal assistance in the CARES Act.')
+0054: 37 lines in 64-bit. ONNX Runtime differs; Blood gives exactly the same
+    missing from ONNX Runtime: ([[326, 990], [347, 990], [347, 1069], [326, 1069]], 'ehol enp')
+0139: 44 lines in 64-bit. ONNX Runtime differs; Blood gives exactly the same
+    ONNX Runtime only: ([[1042, 1], [1280, 66], [1262, 129], [1025, 64]], '炊大了')
+    missing from ONNX Runtime: ([[1043, 1], [1279, 67], [1261, 130], [1024, 64]], '炊吉大了')
+0402: 19 lines in 64-bit. ONNX Runtime differs; Blood gives exactly the same
+    ONNX Runtime only: ([[299, 880], [464, 862], [468, 901], [303, 918]], 'amount')
+    missing from ONNX Runtime: ([[299, 880], [463, 862], [468, 901], [303, 919]], 'amount')
+0456: 25 lines in 64-bit. ONNX Runtime gives exactly the same; Blood differs
+    Blood only: ([[252, 531], [263, 531], [263, 580], [252, 580]], 'q5H62')
+    missing from Blood: ([[252, 531], [263, 531], [263, 580], [252, 580]], 'q5:H62')
+0007: 84 lines in 64-bit. ONNX Runtime differs; Blood gives exactly the same
+    ONNX Runtime only: ([[1220, 210], [1303, 210], [1303, 237], [1220, 237]], '上33')
+    missing from ONNX Runtime: ([[1220, 210], [1302, 210], [1302, 237], [1220, 237]], '上383')
+0146: 7 lines in 64-bit. ONNX Runtime differs; Blood gives exactly the same
+    ONNX Runtime only: ([[28, 254], [75, 279], [65, 296], [19, 270]], 'invoice')
+    missing from ONNX Runtime: ([[28, 254], [75, 280], [66, 296], [18, 271]], 'invoice')

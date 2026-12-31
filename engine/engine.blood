@@ -1,0 +1,444 @@
+namespace hemoglyph.engine
+
+enum Kernel {
+    Pointwise { k: hemoglyph.nn.fast.Pointwise }
+    Depthwise { k: hemoglyph.nn.fast.Depthwise }
+    Dense { k: hemoglyph.nn.fast.Dense }
+    Enlarging { k: hemoglyph.nn.fast.Enlarging }
+    PerChannel { scale: Vec<f32>, shift: Vec<f32> }
+    Plain { kind: Kind }
+}
+
+struct Step {
+    kernel: Kernel
+    act: hemoglyph.nn.fast.Act
+    node: str
+    ins: Vec<u64>
+    out: u64
+    kh: u64
+    kw: u64
+    spec: hemoglyph.nn.ConvSpec
+    /// Whether the last input is added to the result before the activation.
+    adds: bool
+}
+
+/// A model ready to run. It never changes, so several threads can share it, each with its own `Work`.
+pub struct Engine {
+    steps: Vec<Step>
+    /// Channels of each value. Value 0 is the input.
+    channels: Vec<u64>
+    /// Distance between pixels of each value.
+    gaps: Vec<u64>
+    flat: Vec<u64>
+    output: u64
+    /// The last layer of a classifier, which only gives winners.
+    head: Option<hemoglyph.nn.fast.Pointwise>
+}
+
+/// The buffers for running a model, planned for one input size at a time and reused between runs.
+pub struct Work {
+    h: u64
+    w: u64
+    heights: Vec<u64>
+    widths: Vec<u64>
+    /// The buffer that holds each value.
+    slots: Vec<u64>
+    /// For each step, the input it overwrites with its output, if any.
+    reuse: Vec<Option<u64>>
+    buffers: Vec<Vec<f32>>
+}
+
+pub fn Work.new() -> Work { Work { h: 0, w: 0, heights: [], widths: [], slots: [], reuse: [], buffers: [] } }
+
+/// Values start at different places within a memory page. Otherwise the processor mistakes writes to
+/// one for reads of another.
+priv fn offset(slot: u64) -> u64 { slot % 5 * 208 }
+
+/// Prepares a model whose input is an image with `channels` channels.
+pub fn Engine.new(g: hemoglyph.onnx.Graph, channels: u64) -> Engine fails { Error } {
+    if g.inputs.len() != 1 || g.outputs.len() == 0 || channels == 0 { fail unsupported("inputs", "a model must have one input and an output") }
+    let b = Builder.new(g)
+    b.channels.push(channels)
+    b.names.insert(g.inputs[0].clone(), Value { id: 0, form: .Image })
+    for i in 0..g.nodes.len() { b.node(g, i)? }
+    let .Ok(last) = try b.names.get(g.outputs[0]) else { fail unsupported("outputs", "the model's output is missing") }
+    b.skip_joins(last.id)
+    b.join_adds(last.id)
+    // The input can stay without gaps between pixels if only dense convolutions read it.
+    let tight = channels % 8 != 0
+    for l in b.layers {
+        if l.ins.contains(0) && !(l.kind == .Conv && l.spec.groups == 1 && l.kh * l.kw > 1) { tight = false }
+    }
+    let gaps: Vec<u64> = []
+    for c in b.channels { gaps.push(hemoglyph.nn.fast.padded(c)) }
+    if tight { gaps[0] = channels }
+    let steps: Vec<Step> = []
+    for l in b.layers {
+        let o = b.channels[l.out]
+        let sources: Vec<u64> = []
+        for v in l.ins { sources.push(b.channels[v]) }
+        let kernel = arrange(l, sources, o, l.out == last.id && o == 1) catch { hemoglyph.nn.ShapeError { what } => fail misfit(l.node, what) }
+        if kernel is .Enlarging { k } { gaps[l.out] = k.ys }
+        steps.push(Step { kernel: move kernel, act: l.act, node: l.node.clone(), ins: l.ins.clone(), out: l.out, kh: l.kh, kw: l.kw, spec: l.spec, adds: l.adds })
+    }
+    Engine { steps, channels: b.channels.clone(), gaps, flat: b.flat.clone(), output: last.id, head: .None }
+}
+
+/// Prepares a model that ends in a 1x1 convolution and a softmax over many channels, of which only
+/// the winners are needed. It is read with `Engine.winners` instead of `Engine.output`, and doesn't
+/// store the full result.
+pub fn Engine.classifier(g: hemoglyph.onnx.Graph, channels: u64) -> Engine fails { Error } {
+    let e = Engine.new(g, channels)?
+    let n = e.steps.len()
+    let fits = n > 2 && is_kind(e.steps[n - 1], .Softmax) && e.steps[n - 1].ins[0] == e.steps[n - 2].out && e.steps[n - 2].act == .None && e.output == e.steps[n - 1].out
+    if fits && e.steps[n - 2].kernel is .Pointwise { k } {
+        e.head = .Some(k.clone())
+        e.output = e.steps[n - 2].ins[0]
+        e.steps.truncate(n - 2)
+        return e
+    }
+    fail unsupported("output", "it doesn't end in a 1x1 convolution and a softmax")
+}
+
+/// The most likely channel for each pixel after `Engine.run`, for a classifier. Shares are 0 for
+/// channel `ignore` and for repeats.
+pub fn Engine.winners(e: Engine, k: Work, ignore: u64, threads: bool) -> Vec<hemoglyph.nn.fast.Winner> needs { std.tasks.Tasks } {
+    match e.head {
+        .Some(p) => { let x = e.values(k, e.output); p.winners(x, x.len() / e.gaps[e.output], ignore, threads) },
+        .None => [],
+    }
+}
+
+/// How many channels a classifier chooses from.
+pub fn Engine.classes(e: Engine) -> u64 { match e.head { .Some(p) => p.outputs, .None => 0 } }
+
+priv fn arrange(l: Layer, sources: [u64], o: u64, tight: bool) -> Kernel fails { hemoglyph.nn.ShapeError } {
+    let c = sources[0]
+    match l.kind {
+        .Conv => {
+            if l.spec.groups != 1 { return Kernel.Depthwise { k: hemoglyph.nn.fast.Depthwise.new(l.weight, l.bias, c, l.kh, l.kw, l.spec)? } }
+            let plain = (l.adds || sources.len() == 1) && l.kh == 1 && l.kw == 1 && l.spec == hemoglyph.nn.ConvSpec {}
+            if plain { Kernel.Pointwise { k: hemoglyph.nn.fast.Pointwise.new(l.weight, l.bias, o, c)? } }
+            else { Kernel.Dense { k: hemoglyph.nn.fast.Dense.new(l.weight, l.bias, o, sources, l.kh, l.kw, l.spec)? } }
+        },
+        .Enlarging => Kernel.Enlarging { k: hemoglyph.nn.fast.Enlarging.new(l.weight, l.bias, o, c, l.kh, l.kw, tight)? },
+        .PerChannel => {
+            let (scale, shift) = (l.weight.clone(), l.bias.clone())
+            while scale.len() % 8 != 0 { scale.push(1.0); shift.push(0.0) }
+            Kernel.PerChannel { scale, shift }
+        },
+        _ => Kernel.Plain { kind: l.kind },
+    }
+}
+
+/// Plans sizes and buffers for an input of `h` by `w` pixels. Does nothing if they haven't changed.
+pub fn Engine.prepare(e: Engine, mut k: Work, h: u64, w: u64) fails { Error } {
+    if k.h == h && k.w == w && k.slots.len() == e.channels.len() { return }
+    if h == 0 || w == 0 || h > 65536 || w > 65536 { fail misfit("input", "an input of ${w}x$h pixels") }
+    // Not a valid plan until the end.
+    k.h = 0
+    let n = e.channels.len()
+    k.heights = Vec.filled(n, 0)
+    k.widths = Vec.filled(n, 0)
+    k.heights[0] = h
+    k.widths[0] = w
+    for s in e.steps {
+        let (ih, iw) = (k.heights[s.ins[0]], k.widths[s.ins[0]])
+        let (oh, ow) = size(s, ih, iw)?
+        for i in 1..s.ins.len() {
+            let (ph, pw) = (k.heights[s.ins[i]], k.widths[s.ins[i]])
+            let fits = if s.adds { ph == oh && pw == ow } else if is_kind(s, .MultiplyPixel) { ph == 1 && pw == 1 } else { ph == ih && pw == iw }
+            if !fits { fail misfit(s.node, "parts of different sizes: ${iw}x$ih and ${pw}x$ph") }
+        }
+        if oh * ow > 1073741824 / e.gaps[s.out] { fail misfit(s.node, "a result that is too large") }
+        k.heights[s.out] = oh
+        k.widths[s.out] = ow
+    }
+    for v in e.flat { if k.heights[v] != 1 { fail misfit("input", "a height of ${k.heights[v]} where 1 is needed; is the input height wrong?") } }
+
+    // The last step that reads each value. The output is read after the end.
+    let last: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..e.steps.len() { for v in e.steps[i].ins { last[v] = i } }
+    last[e.output] = e.steps.len()
+    k.slots = Vec.filled(n, 0)
+    k.reuse = []
+    let sizes: Vec<u64> = [need(e, k, 0)]
+    let free: Vec<u64> = []
+    for i in 0..e.steps.len() {
+        let s = e.steps[i]
+        let size = need(e, k, s.out)
+        let taken: Option<u64> = .None
+        if works_in_place(s) {
+            // A value used on both sides is still being read while the result is written.
+            let twice = s.ins.len() == 2 && s.ins[0] == s.ins[1]
+            for v in 0..s.ins.len() {
+                if taken == .None && last[s.ins[v]] == i && !twice && (v == 0 || !is_kind(s, .MultiplyPixel)) && (v == 1 || !s.adds) && e.gaps[s.ins[v]] == e.gaps[s.out] { taken = .Some(v) }
+            }
+        }
+        k.reuse.push(taken)
+        let slot = match taken {
+            .Some(v) => k.slots[s.ins[v]],
+            .None => {
+                // The smallest free buffer that is big enough, or else the biggest.
+                let best: Option<u64> = .None
+                for f in 0..free.len() {
+                    let better = match best {
+                        .None => true,
+                        .Some(p) => { let (a, z) = (sizes[free[f]], sizes[free[p]]); if z >= size { a >= size && a < z } else { a > z } },
+                    }
+                    if better { best = .Some(f) }
+                }
+                match best {
+                    .Some(f) => { let x = free[f]; let _ = try free.swap_remove(f); x },
+                    .None => { sizes.push(0); sizes.len() - 1 },
+                }
+            },
+        }
+        k.slots[s.out] = slot
+        sizes[slot] = std.num.max(sizes[slot], size)
+        for v in s.ins {
+            if last[v] == i && k.slots[v] != slot && !free.contains(k.slots[v]) { free.push(k.slots[v]) }
+        }
+    }
+    for i in 0..sizes.len() {
+        if i >= k.buffers.len() { k.buffers.push([]) }
+        if k.buffers[i].len() < sizes[i] + offset(i) { k.buffers[i] = Vec.filled(sizes[i] + offset(i), 0.0) }
+    }
+    k.h = h
+    k.w = w
+}
+
+priv fn need(e: Engine, k: Work, v: u64) -> u64 { k.heights[v] * k.widths[v] * e.gaps[v] }
+
+priv fn is_kind(s: Step, want: Kind) -> bool { match s.kernel { .Plain { kind } => kind == want, _ => false } }
+
+priv fn works_in_place(s: Step) -> bool {
+    if s.adds { return true }
+    match s.kernel {
+        .PerChannel { .. } => true,
+        .Plain { kind } => kind == .Activation || kind == .Add || kind == .Multiply || kind == .MultiplyPixel,
+        _ => false,
+    }
+}
+
+priv fn size(s: Step, h: u64, w: u64) -> (u64, u64) fails { Error } {
+    match s.kernel {
+        .Pointwise { .. } | .PerChannel { .. } => (h, w),
+        .Depthwise { .. } | .Dense { .. } => slide(s, h, w)?,
+        .Enlarging { .. } => (h * s.kh, w * s.kw),
+        .Plain { kind } => match kind {
+            .MaxPool | .AveragePool => slide(s, h, w)?,
+            .Repeat => (h * s.kh, w * s.kw),
+            .Mean => (1, 1),
+            _ => (h, w),
+        },
+    }
+}
+
+priv fn slide(s: Step, h: u64, w: u64) -> (u64, u64) fails { Error } {
+    let .Some(oh) = hemoglyph.nn.conv_len(h, s.kh, s.spec.stride_h, s.spec.pad_top, s.spec.pad_bottom) else { fail misfit(s.node, "an input of ${w}x$h pixels, which is too small") }
+    let .Some(ow) = hemoglyph.nn.conv_len(w, s.kw, s.spec.stride_w, s.spec.pad_left, s.spec.pad_right) else { fail misfit(s.node, "an input of ${w}x$h pixels, which is too small") }
+    (oh, ow)
+}
+
+/// Copies a planar `[C, H, W]` image into the prepared input.
+pub fn Engine.set_planar(e: Engine, mut k: Work, x: [f32]) requires x.len() == k.h * k.w * e.channels[0] {
+    let (c, gap, n) = (e.channels[0], e.gaps[0], k.h * k.w)
+    let from = offset(k.slots[0])
+    for p in 0..n { for ch in 0..c { k.buffers[k.slots[0]][from + p * gap + ch] = x[ch * n + p] } }
+}
+
+/// Takes the prepared input buffer out for writing: rows of pixels, `Engine.input_gap` values apart,
+/// from the start. Hand it back with `Work.give_input` before running.
+pub fn Work.take_input(mut k: Work) -> Vec<f32> { std.mem.take(mut k.buffers[k.slots[0]]) }
+
+pub fn Work.give_input(mut k: Work, move x: Vec<f32>) { k.buffers[k.slots[0]] = move x }
+
+pub fn Engine.input_gap(e: Engine) -> u64 { e.gaps[0] }
+
+/// The output of the last run: rows of pixels, `Engine.output_gap` values apart.
+pub fn Engine.output(e: Engine, k: Work) -> [f32] {
+    let (slot, n) = (k.slots[e.output], need(e, k, e.output))
+    k.buffers[slot][offset(slot)..offset(slot) + n]
+}
+
+pub fn Engine.output_gap(e: Engine) -> u64 { e.gaps[e.output] }
+
+pub fn Engine.output_channels(e: Engine) -> u64 { e.channels[e.output] }
+
+/// Height and width of the output for the prepared size.
+pub fn Engine.output_size(e: Engine, k: Work) -> (u64, u64) { (k.heights[e.output], k.widths[e.output]) }
+
+/// Runs the model on the prepared input. With `threads` unset, it stays on the calling thread.
+pub fn Engine.run(e: Engine, mut k: Work, threads: bool) needs { std.tasks.Tasks } {
+    for i in 0..e.steps.len() { e.step(mut k, i, threads) }
+}
+
+/// Runs step `i` alone.
+fn Engine.step(e: Engine, mut k: Work, i: u64, threads: bool) needs { std.tasks.Tasks } {
+    let s = e.steps[i]
+    let slot = k.slots[s.out]
+    let from = offset(slot)
+    let n = need(e, k, s.out)
+    // Taken out of the list while it's written, so the inputs can be read from the rest.
+    let y = std.mem.take(mut k.buffers[slot])
+    let first = match k.reuse[i] { .Some(v) => v, .None => 0 }
+    e.compute(k, s, first, k.reuse[i] == .None, threads, mut y[from..from + n])
+    k.buffers[slot] = move y
+}
+
+priv fn copy(x: [f32], mut y: [f32]) { let _ = y.copy_from(x) }
+
+priv fn Engine.values(e: Engine, k: Work, v: u64) -> [f32] {
+    let slot = k.slots[v]
+    k.buffers[slot][offset(slot)..offset(slot) + need(e, k, v)]
+}
+
+/// `held` is the input that `y` already holds, for steps that work in place. If `fresh` is set, `y`
+/// holds nothing yet and must be filled with that input first.
+priv fn Engine.compute(e: Engine, k: Work, s: Step, held: u64, fresh: bool, threads: bool, mut y: [f32]) needs { std.tasks.Tasks } {
+    let v = s.ins[0]
+    let (h, w) = (k.heights[v], k.widths[v])
+    let ow = k.widths[s.out]
+    let gap = e.gaps[s.out]
+    let line = ow * gap
+    let act = s.act
+    if s.adds {
+        let more = if fresh { e.values(k, s.ins[1]) } else { [] }
+        match s.kernel {
+            .Pointwise { k: p } => p.add_rows(e.values(k, v), w, more, act, threads, mut y),
+            .Depthwise { k: d } => d.add_rows(e.values(k, v), h, w, ow, more, act, threads, mut y),
+            _ => {},
+        }
+        return
+    }
+    match s.kernel {
+        .Pointwise { k: p } => p.run_rows(e.values(k, v), w, act, threads, mut y),
+        .Depthwise { k: d } => d.run_rows(e.values(k, v), h, w, ow, act, threads, mut y),
+        .Dense { k: d } => {
+            let turn = hemoglyph.nn.fast.rows_per_turn(y.len(), line, 32, threads)
+            std.tasks.par_for_chunks_mut(mut y, turn * line) { i, part =>
+                for r in 0..part.len() / line { e.dense_row(k, s, d, i * turn + r, mut part[r * line..(r + 1) * line]) }
+            }
+        },
+        .Enlarging { k: d } => {
+            let x = e.values(k, v)
+            let turn = hemoglyph.nn.fast.rows_per_turn(y.len(), line * d.kh, 16, threads)
+            std.tasks.par_for_chunks_mut(mut y, turn * line * d.kh) { i, part => d.run(x, w, i * turn, act, mut part) }
+        },
+        .PerChannel { scale, shift } => {
+            let x = if fresh { e.values(k, v) } else { [] }
+            let turn = hemoglyph.nn.fast.rows_per_turn(y.len(), line, 1, threads)
+            std.tasks.par_for_chunks_mut(mut y, turn * line) { i, part =>
+                if fresh { copy(x[i * turn * line..i * turn * line + part.len()], mut part) }
+                hemoglyph.nn.fast.per_channel(scale, shift, mut part)
+                act.apply(mut part)
+            }
+        },
+        .Plain { kind } => match kind {
+            .Activation => {
+                let x = if fresh { e.values(k, v) } else { [] }
+                let turn = hemoglyph.nn.fast.rows_per_turn(y.len(), line, 2, threads)
+                std.tasks.par_for_chunks_mut(mut y, turn * line) { i, part =>
+                    if fresh { copy(x[i * turn * line..i * turn * line + part.len()], mut part) }
+                    act.apply(mut part)
+                }
+            },
+            .Add | .Multiply => {
+                // When filling a fresh buffer, the first input is copied in.
+                let (source, x) = (if fresh { e.values(k, v) } else { [] }, e.values(k, s.ins[1 - held]))
+                let turn = hemoglyph.nn.fast.rows_per_turn(y.len(), line, 1, threads)
+                std.tasks.par_for_chunks_mut(mut y, turn * line) { i, part =>
+                    if fresh { copy(source[i * turn * line..i * turn * line + part.len()], mut part) }
+                    let xr = x[i * turn * line..i * turn * line + part.len()]
+                    if kind == .Add { hemoglyph.nn.fast.add(xr, mut part) } else { hemoglyph.nn.fast.multiply(xr, mut part) }
+                }
+            },
+            .MultiplyPixel => {
+                let (x, scale) = (if fresh { e.values(k, v) } else { [] }, e.values(k, s.ins[1]))
+                let shift: Vec<f32> = Vec.filled(gap, 0.0)
+                let turn = hemoglyph.nn.fast.rows_per_turn(y.len(), line, 1, threads)
+                std.tasks.par_for_chunks_mut(mut y, turn * line) { i, part =>
+                    if fresh { copy(x[i * turn * line..i * turn * line + part.len()], mut part) }
+                    hemoglyph.nn.fast.per_channel(scale, shift, mut part)
+                }
+            },
+            .Mean => {
+                let (x, row) = (e.values(k, v), w * gap)
+                let sums: Vec<f32> = Vec.filled(h * gap, 0.0)
+                let turn = hemoglyph.nn.fast.rows_per_turn(x.len(), row, 1, threads)
+                std.tasks.par_for_chunks_mut(mut sums, turn * gap) { i, part =>
+                    for r in 0..part.len() / gap { hemoglyph.nn.fast.row_sum(x[(i * turn + r) * row..(i * turn + r + 1) * row], mut part[r * gap..(r + 1) * gap]) }
+                }
+                hemoglyph.nn.fast.row_sum(sums, mut y)
+                let share = 1.0 / (h * w).to_f32()
+                for i in 0..gap { y[i] = y[i] * share }
+            },
+            .MaxPool | .AveragePool => {
+                let x = e.values(k, v)
+                let turn = hemoglyph.nn.fast.rows_per_turn(y.len(), line, s.kh * s.kw, threads)
+                std.tasks.par_for_chunks_mut(mut y, turn * line) { i, part =>
+                    hemoglyph.nn.fast.pool(x, gap, h, w, s.kh, s.kw, s.spec, kind == .AveragePool, i * turn, ow, mut part)
+                }
+            },
+            .Repeat => {
+                let x = e.values(k, v)
+                let turn = hemoglyph.nn.fast.rows_per_turn(y.len(), line, 1, threads)
+                std.tasks.par_for_chunks_mut(mut y, turn * line) { i, part => hemoglyph.nn.fast.enlarge(x, gap, w, s.kh, s.kw, i * turn, mut part) }
+            },
+            .Concat => {
+                let turn = hemoglyph.nn.fast.rows_per_turn(y.len(), line, 1, threads)
+                std.tasks.par_for_chunks_mut(mut y, turn * line) { i, part =>
+                    let at: u64 = 0
+                    for id in s.ins {
+                        let from = i * turn * ow * e.gaps[id]
+                        hemoglyph.nn.fast.place(e.values(k, id)[from..from + part.len() / gap * e.gaps[id]], e.channels[id], at, gap, mut part)
+                        at += e.channels[id]
+                    }
+                }
+            },
+            .Softmax => {
+                let (x, c) = (e.values(k, v), e.channels[v])
+                // One pixel at a time: recognition gives a single row of steps.
+                let turn = hemoglyph.nn.fast.rows_per_turn(y.len(), gap, 4, threads)
+                std.tasks.par_for_chunks_mut(mut y, turn * gap) { i, part => hemoglyph.nn.fast.softmax(x[i * turn * gap..i * turn * gap + part.len()], c, mut part) }
+            },
+            _ => {},
+        },
+    }
+}
+
+/// One output row of a dense convolution, from all its input images.
+priv fn Engine.dense_row(e: Engine, k: Work, s: Step, d: hemoglyph.nn.fast.Dense, row: u64, mut y: [f32]) {
+    d.start(mut y)
+    for i in 0..s.ins.len() {
+        let v = s.ins[i]
+        d.accumulate(e.values(k, v), i, e.gaps[v], k.heights[v], k.widths[v], row, mut y)
+    }
+    s.act.apply(mut y)
+}
+
+/// Runs the model 20 times and describes each step with its average time, slowest first.
+pub fn Engine.profile(e: Engine, mut k: Work, threads: bool) -> Vec<str> needs { std.tasks.Tasks } {
+    let times: Vec<(u64, u64)> = []
+    for i in 0..e.steps.len() { times.push((i, 0)) }
+    for _ in 0..20u64 {
+        for i in 0..e.steps.len() {
+            let at = std.perf.now_ns()
+            e.step(mut k, i, threads)
+            times[i].1 = times[i].1 + std.perf.now_ns() - at
+        }
+    }
+    times.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    let out: Vec<str> = []
+    for (i, t) in times {
+        let s = e.steps[i]
+        let name = match s.kernel {
+            .Pointwise { .. } => "1x1", .Depthwise { .. } => "depthwise", .Dense { .. } => "dense",
+            .Enlarging { .. } => "enlarging", .PerChannel { .. } => "per channel", .Plain { kind } => "$kind",
+        }
+        let v = s.ins[0]
+        out.push("${t.to_f64() / 20000000.0} ms  $name ${s.kh}x${s.kw} ${s.act}: ${e.channels[v]}x${k.heights[v]}x${k.widths[v]} -> ${e.channels[s.out]}x${k.heights[s.out]}x${k.widths[s.out]}${if k.reuse[i] == .None { "" } else { " in place" }}")
+    }
+    out
+}

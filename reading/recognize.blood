@@ -1,0 +1,86 @@
+namespace hemoglyph.reading
+
+/// The character list can't be used.
+@derive(Show)
+pub struct BadCharacters { pub why: str }
+
+/// Reads the characters a recognition model knows from its `inference.yml`. The first entry stands
+/// for "no character" and the last is a space.
+pub fn characters(yaml: str) -> Vec<str> fails { BadCharacters } {
+    let out: Vec<str> = [""]
+    let inside = false
+    for raw in yaml.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1] } else { raw }
+        if !inside { inside = line == "  character_dict:"; continue }
+        if !line.starts_with("  - ") { break }
+        let v = line[4..].clone()
+        if v.len() >= 2 && v.starts_with("'") && v.ends_with("'") {
+            out.push(v[1..v.len() - 1].clone().replace("''", "'"))
+        } else if v.len() == 0 || v.starts_with("\"") || v.starts_with("'") {
+            fail BadCharacters { why: "entry ${out.len()} of the character list is not understood: $v" }
+        } else {
+            out.push(v)
+        }
+    }
+    if out.len() == 1 { fail BadCharacters { why: "there is no character list" } }
+    out.push(" ")
+    out
+}
+
+/// The height of the images the recognition model reads.
+const HEIGHT: u64 = 48
+
+/// Cuts a box out of the image as a straight, upright picture of one line of text.
+pub fn cut(s: hemoglyph.vision.Bgr, table: hemoglyph.vision.Cubic, b: Box) -> hemoglyph.vision.Bgr {
+    let q = hemoglyph.vision.min_area_rect(b.corners).corners()
+    let w = std.f32.max(distance(q[0], q[1]), distance(q[2], q[3])).to_u64()
+    let h = std.f32.max(distance(q[0], q[3]), distance(q[1], q[2])).to_u64()
+    let c = s.straighten(table, q, std.num.max(w, 1), std.num.max(h, 1))
+    if c.h.to_f64() / c.w.to_f64() >= 1.5 { c.turn_left() } else { c }
+}
+
+priv fn distance(a: hemoglyph.vision.Corner, b: hemoglyph.vision.Corner) -> f32 {
+    let (dx, dy) = (a.x - b.x, a.y - b.y)
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+/// The width of the model's input for a line of `w` by `h` pixels, and how much of it the line fills.
+pub fn recognition_width(w: u64, h: u64) -> (u64, u64) {
+    let ratio = w.to_f64() / h.to_f64()
+    let full = (HEIGHT.to_f64() * std.num.max(320.0 / 48.0, ratio)).to_u64()
+    if full > 3200 { return (3200, 3200) }
+    (full, std.num.min(full, std.f64.ceil(HEIGHT.to_f64() * ratio).to_u64()))
+}
+
+/// Resizes a line and hands it to the recognition model.
+pub fn recognition_input(line: hemoglyph.vision.Bgr, e: hemoglyph.engine.Engine, mut k: hemoglyph.engine.Work) needs { std.tasks.Tasks } fails { hemoglyph.engine.Error } {
+    let (full, used) = recognition_width(line.w, line.h)
+    let s = line.resize(used, HEIGHT)
+    e.prepare(mut k, HEIGHT, full)?
+    let x = k.take_input()
+    let gap = e.input_gap()
+    for y in 0..HEIGHT {
+        for i in 0..used {
+            let (from, to) = ((y * used + i) * 3, (y * full + i) * gap)
+            for c in 0..3u64 { x[to + c] = (s.data[from + c].to_f32() / 255.0 - 0.5) / 0.5 }
+        }
+        for i in (y * full + used) * gap..(y + 1) * full * gap { x[i] = 0.0 }
+    }
+    k.give_input(move x)
+}
+
+/// Turns the most likely character of each step into text and its average certainty. Repeats count
+/// once unless something else is between them, and 0 stands for no character.
+pub fn decode(steps: [hemoglyph.nn.fast.Winner], chars: [str]) -> (str, f64) {
+    let text = ""
+    let (sum, kept, before) = (0.0f64, 0u64, 0u64)
+    for s in steps {
+        if s.channel != 0 && s.channel != before {
+            text.push(chars[s.channel])
+            sum += s.share.to_f64()
+            kept += 1
+        }
+        before = s.channel
+    }
+    (text, if kept == 0 { 0.0 } else { sum / kept.to_f64() })
+}

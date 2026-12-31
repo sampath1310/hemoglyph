@@ -1,0 +1,72 @@
+namespace hemoglyph.reading
+
+priv const CHARS: [str; 5] = ["", "a", "b", "c", " "]
+
+priv fn steps(best: [u64], p: f32) -> Vec<hemoglyph.nn.fast.Winner> {
+    let out: Vec<hemoglyph.nn.fast.Winner> = []
+    for b in best { out.push(hemoglyph.nn.fast.Winner { channel: b, share: p }) }
+    out
+}
+
+test "repeats count once, and nothing between them makes two" {
+    let (text, score) = decode(steps([1, 1, 0, 1, 2, 2, 4, 3, 0], 0.5), CHARS)
+    assert text == "aab c"
+    assert (score - 0.5).abs() < 1e-6
+}
+
+test "a line with no characters is empty" {
+    let (text, score) = decode(steps([0, 0, 0], 0.9), CHARS)
+    assert text == ""
+    assert score == 0.0
+}
+
+test "the character list starts empty and ends with a space" {
+    let list = "a:\n  character_dict:\n  - '!'\n  - ''''\n  - x\n  - \u{3000}\n"
+    assert characters(list)? == ["", "!", "'", "x", "\u{3000}", " "]
+    assert (try characters("a: 1\n")).ok() is .None
+    assert (try characters("  character_dict:\n  - \"\\n\"\n")).ok() is .None
+}
+
+test "the real character list has 6904 entries" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("models/tiny_rec/inference.yml")? { assert characters(std.sys.Fs.read_text("models/tiny_rec/inference.yml")?)?.len() == 6906 }
+    }
+}
+
+test "detection sizes are PaddleOCR's" {
+    assert detection_size(1280, 720) == (1280, 704)
+    assert detection_size(38, 22) == (96, 64)
+    assert detection_size(9000, 3000) == (4000, 1344)
+    assert detection_size(100, 80) == (96, 64)
+    assert detection_size(1, 1) == (64, 64)
+}
+
+test "line widths are PaddleOCR's" {
+    assert recognition_width(100, 48) == (320, 100)
+    assert recognition_width(480, 48) == (480, 480)
+    assert recognition_width(10000, 48) == (3200, 3200)
+    assert recognition_width(1, 40) == (320, 2)
+}
+
+test "nothing found in an empty or a full map" {
+    assert boxes(Vec.filled<f32>(64 * 32, 0.0), 64, 32, 64, 32).len() == 0
+    let b = boxes(Vec.filled<f32>(64 * 32, 1.0), 64, 32, 128, 64)
+    assert b.len() == 1
+    assert b[0].corners[0] == hemoglyph.vision.Point { x: 0, y: 0 }
+    assert b[0].corners[2] == hemoglyph.vision.Point { x: 128, y: 64 }
+}
+
+// Any map gives boxes inside the image, in order, without a crash.
+test "boxes stay inside the image" (seed: u64, mut t: std.Tape) {
+    let (w, h) = (t.pick(70) + 1, t.pick(50) + 1)
+    let map: Vec<f32> = Vec.filled(w * h, 0.1)
+    for _ in 0..t.pick(9) {
+        let (x, y, bw, bh) = (t.pick(w), t.pick(h), t.pick(30) + 1, t.pick(14) + 1)
+        for r in y..std.num.min(y + bh, h) { for c in x..std.num.min(x + bw, w) { map[r * w + c] = 0.95 } }
+    }
+    let (tw, th) = (t.pick(500) + 1, t.pick(500) + 1)
+    for b in boxes(map, w, h, tw, th) {
+        assert b.score >= 0.6
+        for p in b.corners { assert p.x >= 0 && p.y >= 0 && p.x <= tw.to_i64() && p.y <= th.to_i64() }
+    }
+}

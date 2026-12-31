@@ -1,0 +1,65 @@
+namespace hemoglyph.nn.fast
+
+test "planar and channels-last order round trip" (seed: u64, mut t: std.Tape) {
+    let (c, h, w) = (t.pick(20) + 1, t.pick(6) + 1, t.pick(6) + 1)
+    let x = hemoglyph.testkit.noise(c * h * w, seed)
+    assert to_planar(from_planar(x, c, h, w), c, h, w) == x
+}
+
+test "fast 1x1 convolution matches the reference" (seed: u64, mut t: std.Tape) {
+    let (c, o, h, w) = (t.pick(24) + 1, t.pick(40) + 1, t.pick(3) + 1, t.pick(9) + 1)
+    let x = hemoglyph.testkit.noise(c * h * w, seed)
+    let wt = hemoglyph.testkit.noise(o * c, seed + 1)
+    let bias = if t.pick(2) == 0 { [] } else { hemoglyph.testkit.noise(o, seed + 2) }
+    let want = hemoglyph.nn.ref.conv(hemoglyph.nn.Tensor.new([1, c, h, w], x.clone())?, hemoglyph.nn.Tensor.new([o, c, 1, 1], wt.clone())?, bias, hemoglyph.nn.ConvSpec {})?
+    let p = Pointwise.new(wt, bias, o, c)?
+    let y: Vec<f32> = Vec.filled(h * w * padded(o), 9.0)
+    p.run(from_planar(x, c, h, w), mut y)
+    assert hemoglyph.testkit.close(to_planar(y, o, h, w), want.data, 0.0001, 0.001)
+    for px in 0..h * w {
+        for ch in o..padded(o) { assert y[px * padded(o) + ch] == 0.0 }
+    }
+}
+
+test "fast depthwise convolution matches the reference" (seed: u64, mut t: std.Tape) {
+    let (c, h, w) = (t.pick(20) + 1, t.pick(8) + 5, t.pick(8) + 5)
+    let k: u64 = if t.pick(3) == 0 { 5 } else { 3 }
+    let kh: u64 = if t.pick(4) == 0 { 1 } else { k }
+    let spec = hemoglyph.nn.ConvSpec { stride_h: t.pick(2) + 1, stride_w: t.pick(2) + 1, pad_top: kh / 2, pad_bottom: kh / 2, pad_left: k / 2, pad_right: k / 2, groups: c }
+    let x = hemoglyph.testkit.noise(c * h * w, seed)
+    let wt = hemoglyph.testkit.noise(c * kh * k, seed + 1)
+    let bias = hemoglyph.testkit.noise(c, seed + 2)
+    let want = hemoglyph.nn.ref.conv(hemoglyph.nn.Tensor.new([1, c, h, w], x.clone())?, hemoglyph.nn.Tensor.new([c, 1, kh, k], wt.clone())?, bias, spec)?
+    let (oh, ow) = (want.dims[2], want.dims[3])
+    let d = Depthwise.new(wt, bias, c, kh, k, spec)?
+    let xl = from_planar(x, c, h, w)
+    let y: Vec<f32> = Vec.filled(oh * ow * padded(c), 9.0)
+    d.run(xl, h, w, 0, ow, mut y)
+    assert hemoglyph.testkit.close(to_planar(y, c, oh, ow), want.data, 0.0001, 0.001)
+}
+
+test "fast dense convolution matches the reference" (seed: u64, mut t: std.Tape) {
+    let sources: Vec<u64> = [t.pick(18) + 1]
+    if t.pick(2) == 0 { sources.push(t.pick(18) + 1) }
+    let c = if sources.len() == 2 { sources[0] + sources[1] } else { sources[0] }
+    let (o, h, w) = (t.pick(34) + 1, t.pick(5) + 2, t.pick(30) + 2)
+    let (kh, kw) = (t.pick(3) + 1, t.pick(3) + 1)
+    let spec = hemoglyph.nn.ConvSpec { stride_h: t.pick(2) + 1, stride_w: t.pick(2) + 1, pad_top: t.pick(kh), pad_bottom: kh - 1, pad_left: t.pick(kw), pad_right: kw - 1 }
+    let x = hemoglyph.testkit.noise(c * h * w, seed)
+    let wt = hemoglyph.testkit.noise(o * c * kh * kw, seed + 1)
+    let bias = if t.pick(2) == 0 { [] } else { hemoglyph.testkit.noise(o, seed + 2) }
+    let want = hemoglyph.nn.ref.conv(hemoglyph.nn.Tensor.new([1, c, h, w], x.clone())?, hemoglyph.nn.Tensor.new([o, c, kh, kw], wt.clone())?, bias, spec)?
+    let (oh, ow) = (want.dims[2], want.dims[3])
+    let d = Dense.new(wt, bias, o, sources, kh, kw, spec)?
+    let first = from_planar(x[0..sources[0] * h * w], sources[0], h, w)
+    let y: Vec<f32> = Vec.filled(oh * ow * padded(o), 9.0)
+    for r in 0..oh {
+        d.start(mut y[r * ow * padded(o)..(r + 1) * ow * padded(o)])
+        d.accumulate(first, 0, padded(sources[0]), h, w, r, mut y[r * ow * padded(o)..(r + 1) * ow * padded(o)])
+        if sources.len() == 2 {
+            let second = from_planar(x[sources[0] * h * w..c * h * w], sources[1], h, w)
+            d.accumulate(second, 1, padded(sources[1]), h, w, r, mut y[r * ow * padded(o)..(r + 1) * ow * padded(o)])
+        }
+    }
+    assert hemoglyph.testkit.close(to_planar(y, o, oh, ow), want.data, 0.0001, 0.001)
+}

@@ -1,0 +1,89 @@
+/// Reads the text in images.
+///
+///     let ocr = hemoglyph.open(detection, recognition, characters)?
+///     let page = ocr.read(image_bytes)?
+///     for line in page.lines { use(line.text) }
+///
+/// The caller loads the files: this package can't touch the disk or the network. Lines are read on
+/// several threads, so callers need `std.tasks.Tasks` (`provide { std.tasks.PoolTasks } { .. }`).
+namespace hemoglyph
+
+/// What went wrong. `code` never changes for the same problem; `text` explains it to a person.
+@derive(Eq, Show)
+pub enum Error {
+    /// The model files are missing, damaged or don't belong together.
+    Models { what: str }
+    /// The image's data is incomplete or wrong.
+    Damaged
+    /// Not an image, or a kind this package doesn't read.
+    Unsupported
+    /// More pixels than allowed.
+    TooLarge { w: u64, h: u64 }
+    /// The models could not handle this image.
+    Failed { what: str }
+}
+
+/// A fixed name for programs to act on.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Models { .. } => "models_unusable",
+        .Damaged => "image_damaged",
+        .Unsupported => "image_unsupported",
+        .TooLarge { .. } => "image_too_large",
+        .Failed { .. } => "read_failed",
+    }
+}
+
+/// An explanation for people.
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Models { what } => what.clone(),
+        .Damaged => "the image is damaged",
+        .Unsupported => "this is not an image, or not a kind that this program reads",
+        .TooLarge { w, h } => "the image is too large: ${w}x$h pixels",
+        .Failed { what } => what.clone(),
+    }
+}
+
+/// One image: its size in pixels, and its lines of text from top to bottom.
+pub struct Page { pub width: u64, pub height: u64, pub lines: Vec<hemoglyph.reading.Line> }
+
+/// Models that are ready to read, with memory that is reused between images.
+pub struct Ocr { reader: hemoglyph.reading.Reader, desk: hemoglyph.reading.Desk }
+
+/// Prepares the models: the contents of the detection `inference.onnx`, the recognition
+/// `inference.onnx`, and the recognition `inference.yml`, which lists the characters.
+pub fn open(detection: [u8], recognition: [u8], characters: str) -> Ocr fails { Error } {
+    let det = graph(detection, "detection")?
+    let rec = graph(recognition, "recognition")?
+    let .Ok(chars) = try hemoglyph.reading.characters(characters) else { fail Error.Models { what: "the character list can't be read" } }
+    match try hemoglyph.reading.Reader.new(det, rec, move chars) {
+        .Ok(reader) => Ocr { reader: move reader, desk: hemoglyph.reading.Desk.new() },
+        .Err(e) => { fail Error.Models { what: e.text() } },
+    }
+}
+
+priv fn graph(bytes: [u8], which: str) -> hemoglyph.onnx.Graph fails { Error } {
+    match try hemoglyph.onnx.parse(bytes) {
+        .Ok(g) => move g,
+        .Err(e) => { fail Error.Models { what: "the $which model: ${e.text()}" } },
+    }
+}
+
+/// Reads a PNG, JPEG, WebP, BMP, TIFF or GIF file's contents. A page without text has no lines.
+pub fn Ocr.read(mut o: Ocr, bytes: [u8]) -> Page needs { std.tasks.Tasks } fails { Error } {
+    match try hemoglyph.vision.decode(bytes) {
+        .Ok(pixels) => o.read_pixels(pixels)?,
+        .Err(.Malformed) => { fail Error.Damaged },
+        .Err(.Unsupported) => { fail Error.Unsupported },
+        .Err(.PixelLimit { w, h }) => { fail Error.TooLarge { w: w.to_u64(), h: h.to_u64() } },
+    }
+}
+
+/// Reads pixels that are already in memory, such as a screenshot: rows of blue, green, red bytes.
+pub fn Ocr.read_pixels(mut o: Ocr, pixels: hemoglyph.vision.Bgr) -> Page needs { std.tasks.Tasks } fails { Error } {
+    match try o.reader.read(pixels, mut o.desk) {
+        .Ok(lines) => Page { width: pixels.w, height: pixels.h, lines: move lines },
+        .Err(e) => { fail Error.Failed { what: e.text() } },
+    }
+}

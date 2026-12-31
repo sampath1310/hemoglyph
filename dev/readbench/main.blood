@@ -1,0 +1,97 @@
+/// Times reading every reference image, the way tools/baseline/measure.py times PaddleOCR: file
+/// reading and decoding included, each image once to warm up, then the whole set repeatedly.
+///   hemoglyph-readbench SECONDS [FOLDER]
+namespace hemoglyph.dev.readbench
+
+priv fn ms(from: u64, to: u64) -> f64 { (to - from).to_f64() / 1000000.0 }
+
+priv fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    if v.len() % 2 == 1 { v[v.len() / 2] } else { (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0 }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, hemoglyph.onnx.Error, hemoglyph.engine.Error, hemoglyph.reading.BadCharacters, image.Error } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let seconds = if args.len() > 0 { std.text.parse_i64(args[0])?.to_u64() } else { 10 }
+        let folder = if args.len() > 1 { args[1].clone() } else { "testdata/images" }
+        let begin = std.perf.now_ns()
+        let r = hemoglyph.reading.Reader.new(hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_det/inference.onnx")?)?, hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_rec/inference.onnx")?)?, hemoglyph.reading.characters(std.sys.Fs.read_text("models/tiny_rec/inference.yml")?)?)?
+        std.sys.Stdio.write_out("loading the models: ${ms(begin, std.perf.now_ns())} ms\n")?
+        let d = hemoglyph.reading.Desk.new()
+        let names: Vec<str> = []
+        for n in std.sys.Fs.list(folder)? { if n.name.ends_with(".png") { names.push(n.name.clone()) } }
+        names.sort()
+        let (whole, decoding, finding) = (Vec.new<Vec<f64>>(), Vec.new<Vec<f64>>(), Vec.new<Vec<f64>>())
+        for _ in names { whole.push([]); decoding.push([]); finding.push([]) }
+        if args.contains("--steps") { steps(names, folder)?; return }
+        let (rounds, start) = (0u64, 0u64)
+        while rounds < 4 || std.perf.now_ns() - start < seconds * 1000000000 {
+            if rounds == 1 { start = std.perf.now_ns() }
+            for i in 0..names.len() {
+                let a = std.perf.now_ns()
+                let s = hemoglyph.vision.decode(std.sys.Fs.read("$folder/${names[i]}")?)?
+                let b = std.perf.now_ns()
+                let _ = r.read(s, mut d)?
+                let c = std.perf.now_ns()
+                let _ = r.find(s, mut d)?
+                let e = std.perf.now_ns()
+                if rounds == 0 { continue }
+                whole[i].push(ms(a, c))
+                decoding[i].push(ms(a, b))
+                finding[i].push(ms(c, e))
+            }
+            rounds += 1
+        }
+        std.sys.Stdio.write_out("threads=${std.tasks.Tasks.width()} rounds=${rounds - 1}\n")?
+        let (total, dec, find) = (0.0f64, 0.0f64, 0.0f64)
+        for i in 0..names.len() {
+            let (x, y, z) = (median(mut whole[i]), median(mut decoding[i]), median(mut finding[i]))
+            total += x
+            dec += y
+            find += z
+            std.sys.Stdio.write_out("image ${names[i][0..names[i].len() - 4]} median=$x min=${whole[i][0]} max=${whole[i][whole[i].len() - 1]} decode=$y find=$z read=${x - y - z}\n")?
+        }
+        std.sys.Stdio.write_out("total median=$total decode=$dec find=$find read=${total - dec - find}\n")?
+    }
+}
+
+/// Times the parts of finding lines and of reading them on one thread.
+priv fn steps(names: [str], folder: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, hemoglyph.onnx.Error, hemoglyph.engine.Error, image.Error } {
+    let det = hemoglyph.engine.Engine.new(hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_det/inference.onnx")?)?, 3)?
+    let rec = hemoglyph.engine.Engine.classifier(hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_rec/inference.onnx")?)?, 3)?
+    let (k, q, table) = (hemoglyph.engine.Work.new(), hemoglyph.engine.Work.new(), hemoglyph.vision.Cubic.new())
+    let sums: [f64; 7] = [0.0; 7]
+    for name in names {
+        let s = hemoglyph.vision.decode(std.sys.Fs.read("$folder/$name")?)?
+        let t: [f64; 7] = [0.0; 7]
+        for round in 0..6u64 {
+            let v: [f64; 7] = [0.0; 7]
+            let at = std.perf.now_ns()
+            hemoglyph.reading.detection_input(s, det, mut k)?
+            v[0] = lap(mut at)
+            det.run(mut k, std.tasks.Tasks.width() > 1)
+            v[1] = lap(mut at)
+            let (h, w) = det.output_size(k)
+            let found = hemoglyph.reading.boxes(det.output(k)[0..w * h], w, h, s.w, s.h)
+            v[2] = lap(mut at)
+            for b in found {
+                at = std.perf.now_ns()
+                let line = hemoglyph.reading.cut(s, table, b)
+                v[3] += lap(mut at)
+                hemoglyph.reading.recognition_input(line, rec, mut q)?
+                v[4] += lap(mut at)
+                rec.run(mut q, false)
+                v[5] += lap(mut at)
+                let _ = rec.winners(q, 0, false)
+                v[6] += lap(mut at)
+            }
+            for i in 0..7u64 { if round == 1 || (round > 1 && v[i] < t[i]) { t[i] = v[i] } }
+        }
+        std.sys.Stdio.write_out("$name: input ${t[0]} model ${t[1]} boxes ${t[2]} | cut ${t[3]} input ${t[4]} model ${t[5]} winners ${t[6]}\n")?
+        for i in 0..7u64 { sums[i] = sums[i] + t[i] }
+    }
+    std.sys.Stdio.write_out("all: input ${sums[0]} model ${sums[1]} boxes ${sums[2]} | cut ${sums[3]} input ${sums[4]} model ${sums[5]} winners ${sums[6]}\n")?
+}
+
+priv fn lap(mut at: u64) -> f64 { let now = std.perf.now_ns(); let d = ms(at, now); at = now; d }

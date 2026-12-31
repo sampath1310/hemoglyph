@@ -1,0 +1,54 @@
+namespace hemoglyph.nn
+
+/// Dense `f32` values in row-major order.
+pub struct Tensor {
+    pub dims: Vec<u64>
+    pub data: Vec<f32>
+}
+
+/// Shapes that an operation can't use together.
+@derive(Eq, Show)
+pub struct ShapeError { pub what: str }
+
+/// The product of `dims`, or `.None` if it doesn't fit in a `u64`.
+pub fn element_count(dims: [u64]) -> Option<u64> {
+    let n: u64 = 1
+    for d in dims {
+        if d != 0 && n > std.u64.MAX / d { return .None }
+        n = n * d
+    }
+    .Some(n)
+}
+
+/// A tensor over `data`, which must hold exactly one value per element of `dims`.
+pub fn Tensor.new(move dims: Vec<u64>, move data: Vec<f32>) -> Tensor fails { ShapeError } {
+    if element_count(dims) != .Some(data.len()) {
+        fail ShapeError { what: "tensor data doesn't match its dimensions" }
+    }
+    Tensor { dims, data }
+}
+
+/// A tensor of zeros.
+pub fn Tensor.zeros(move dims: Vec<u64>) -> Tensor fails { ShapeError } {
+    let .Some(n) = element_count(dims) else { fail ShapeError { what: "tensor is too large" } }
+    Tensor { dims, data: Vec.filled(n, 0.0) }
+}
+
+/// How a 2D convolution moves over its input. Dilation is always 1.
+@derive(Copy, Eq, Show)
+pub struct ConvSpec {
+    pub stride_h: u64 = 1
+    pub stride_w: u64 = 1
+    pub pad_top: u64 = 0
+    pub pad_left: u64 = 0
+    pub pad_bottom: u64 = 0
+    pub pad_right: u64 = 0
+    pub groups: u64 = 1
+}
+
+/// The output length along one axis, or `.None` if the kernel doesn't fit.
+pub fn conv_len(input: u64, kernel: u64, stride: u64, pad_before: u64, pad_after: u64) -> Option<u64> {
+    let padded = input + pad_before + pad_after
+    if stride == 0 || kernel == 0 || padded < kernel { return .None }
+    .Some((padded - kernel) / stride + 1)
+}

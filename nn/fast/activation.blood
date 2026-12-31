@@ -1,0 +1,138 @@
+namespace hemoglyph.nn.fast
+
+/// What is applied to each value after a layer.
+@derive(Copy, Eq, Show)
+pub enum Act {
+    None
+    Relu
+    Sigmoid
+    Gelu
+    Erf
+    /// `alpha * v + beta`, limited to 0..1.
+    HardSigmoid { alpha: f32, beta: f32 }
+    /// `v` times its hard sigmoid.
+    HardSwish { alpha: f32, beta: f32 }
+}
+
+/// Applies `a` in place. The length must be a multiple of 8.
+@overflow(wrap)
+pub fn Act.apply(a: Act, mut y: [f32]) {
+    let i: u64 = 0
+    let n = y.len()
+    match a {
+        .None => {},
+        .Relu => {
+            let zero = std.simd.f32x8.splat(0.0)
+            while i < n { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, i).max(zero), mut y, i); i += 8 }
+        },
+        .Sigmoid => {
+            let one = std.simd.f32x8.splat(1.0)
+            while i < n { std.simd.f32x8.store_slice(one / (one + exp8(-std.simd.f32x8.load_slice(y, i))), mut y, i); i += 8 }
+        },
+        .Gelu => while i < n { std.simd.f32x8.store_slice(gelu8(std.simd.f32x8.load_slice(y, i)), mut y, i); i += 8 },
+        .Erf => while i < n { std.simd.f32x8.store_slice(erf8(std.simd.f32x8.load_slice(y, i)), mut y, i); i += 8 },
+        .HardSigmoid { alpha, beta } => {
+            let (p, q) = (std.simd.f32x8.splat(alpha), std.simd.f32x8.splat(beta))
+            let (zero, one) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(1.0))
+            while i < n { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, i).fma(p, q).max(zero).min(one), mut y, i); i += 8 }
+        },
+        .HardSwish { alpha, beta } => {
+            let (p, q) = (std.simd.f32x8.splat(alpha), std.simd.f32x8.splat(beta))
+            let (zero, one) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(1.0))
+            while i < n {
+                let v = std.simd.f32x8.load_slice(y, i)
+                std.simd.f32x8.store_slice(v * v.fma(p, q).max(zero).min(one), mut y, i)
+                i += 8
+            }
+        },
+    }
+}
+
+/// `1 / (1 + a1 x + ... + a6 x^6)^16`, which is `1 - erf(x)` for `x >= 0` to within 3e-7
+/// (Abramowitz and Stegun, 7.1.28).
+@inline(always)
+priv fn erfc8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let p = x.fma(std.simd.f32x8.splat(0.0000430638), std.simd.f32x8.splat(0.0002765672))
+    p = p.fma(x, std.simd.f32x8.splat(0.0001520143))
+    p = p.fma(x, std.simd.f32x8.splat(0.0092705272))
+    p = p.fma(x, std.simd.f32x8.splat(0.0422820123))
+    p = p.fma(x, std.simd.f32x8.splat(0.0705230784))
+    p = p.fma(x, std.simd.f32x8.splat(1.0))
+    let p2 = p * p
+    let p4 = p2 * p2
+    let p8 = p4 * p4
+    std.simd.f32x8.splat(1.0) / (p8 * p8)
+}
+
+@inline(always)
+priv fn erf8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let r = std.simd.f32x8.splat(1.0) - erfc8(v.max(-v))
+    std.simd.f32x8.select(v < std.simd.f32x8.splat(0.0), -r, r)
+}
+
+/// `v / 2 * (1 + erf(v / sqrt 2))`.
+@inline(always)
+priv fn gelu8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let part = v * std.simd.f32x8.splat(0.5) * erfc8(v.max(-v) * std.simd.f32x8.splat(0.70710678))
+    std.simd.f32x8.select(v < std.simd.f32x8.splat(0.0), part, v - part)
+}
+
+/// e to the power of each lane.
+@inline(always)
+priv fn exp8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = v.max(std.simd.f32x8.splat(-87.0)).min(std.simd.f32x8.splat(88.0))
+    // Adding 1.5 * 2^23 rounds to a whole number and leaves it in the low bits.
+    let magic = std.simd.f32x8.splat(12582912.0)
+    let t = x.fma(std.simd.f32x8.splat(1.44269504), magic)
+    let n = t - magic
+    let r = n.fma(std.simd.f32x8.splat(-0.693359375), x)
+    r = n.fma(std.simd.f32x8.splat(0.00021219444), r)
+    let p = r.fma(std.simd.f32x8.splat(0.0013888889), std.simd.f32x8.splat(0.008333333))
+    p = p.fma(r, std.simd.f32x8.splat(0.041666668))
+    p = p.fma(r, std.simd.f32x8.splat(0.16666667))
+    p = p.fma(r, std.simd.f32x8.splat(0.5))
+    p = p.fma(r, std.simd.f32x8.splat(1.0))
+    p = p.fma(r, std.simd.f32x8.splat(1.0))
+    let b: [f32; 8] = std.simd.f32x8.to_array(t)
+    p * std.simd.f32x8.from_array([power(b[0]), power(b[1]), power(b[2]), power(b[3]), power(b[4]), power(b[5]), power(b[6]), power(b[7])])
+}
+
+/// 2 to the power of the whole number in the low bits of `t`.
+@inline(always)
+@overflow(wrap)
+priv fn power(t: f32) -> f32 { std.f32.from_bits((t.to_bits() << 23) + 0x3F800000) }
+
+/// Softmax over the first `c` channels of each pixel.
+@overflow(wrap)
+pub fn softmax(x: [f32], c: u64, mut y: [f32]) {
+    let s = padded(c)
+    let at: u64 = 0
+    while at < x.len() {
+        let (xr, yr) = (x[at..at + s], at)
+        let top = std.simd.f32x8.splat(xr[0])
+        let i: u64 = 0
+        while i + 8 <= c { top = top.max(std.simd.f32x8.load_slice(xr, i)); i += 8 }
+        let best = top.reduce_max()
+        while i < c { best = std.f32.max(best, xr[i]); i += 1 }
+        let (shift, sum) = (std.simd.f32x8.splat(best), std.simd.f32x8.splat(0.0))
+        i = 0
+        while i + 8 <= c {
+            let e = exp8(std.simd.f32x8.load_slice(xr, i) - shift)
+            sum += e
+            std.simd.f32x8.store_slice(e, mut y, yr + i)
+            i += 8
+        }
+        let total = sum.reduce_add()
+        while i < c {
+            let e = std.f32.exp(xr[i] - best)
+            total += e
+            y[yr + i] = e
+            i += 1
+        }
+        while i < s { y[yr + i] = 0.0; i += 1 }
+        let k = std.simd.f32x8.splat(1.0 / total)
+        i = 0
+        while i < s { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, yr + i) * k, mut y, yr + i); i += 8 }
+        at += s
+    }
+}

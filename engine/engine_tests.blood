@@ -1,0 +1,131 @@
+namespace hemoglyph.engine
+
+/// The output as ONNX orders it: `[C, H, W]` for images, `[W, C]` for sequences.
+priv fn result(e: Engine, k: Work, steps: bool) -> Vec<f32> {
+    let (c, gap, y) = (e.output_channels(), e.output_gap(), e.output(k))
+    let (n, out) = (y.len() / gap, Vec.new<f32>())
+    if steps { for p in 0..n { for ch in 0..c { out.push(y[p * gap + ch]) } } }
+    else { for ch in 0..c { for p in 0..n { out.push(y[p * gap + ch]) } } }
+    out
+}
+
+test "the fast engine matches ONNX Runtime on every fixture" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in cases() {
+            let g = hemoglyph.onnx.parse(std.sys.Fs.read("testdata/ops/$name.onnx")?)?
+            let x = tensor("testdata/ops/$name.in.t32")?
+            let want = tensor("testdata/ops/$name.out.t32")?
+            let e = Engine.new(g, x.dims[1])?
+            for threads in [false, true] {
+                let k = Work.new()
+                e.prepare(mut k, x.dims[2], x.dims[3])?
+                e.set_planar(mut k, x.data)
+                e.run(mut k, threads)
+                let got = result(e, k, want.dims.len() == 3)
+                if !hemoglyph.testkit.close(got, want.data, 0.00005, 0.0005) {
+                    std.sys.Stdio.write_out("$name: largest difference ${hemoglyph.testkit.max_error(got, want.data)}\n")?
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "layers are merged where that is allowed" {
+    provide { std.sys.Host } {
+        for (name, steps) in [("conv_add_bias_gelu", 1u64), ("conv_grouped_stride21_gelu", 1), ("value_used_twice", 3), ("detection_end", 2), ("concat_into_conv", 3), ("recognition_end", 6)] {
+            let g = hemoglyph.onnx.parse(std.sys.Fs.read("testdata/ops/$name.onnx")?)?
+            let e = Engine.new(g, tensor("testdata/ops/$name.in.t32")?.dims[1])?
+            assert e.steps.len() == steps
+        }
+    }
+}
+
+test "running on many threads gives exactly the same result, at changing sizes" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = hemoglyph.onnx.parse(std.sys.Fs.read("testdata/ops/detection_end.onnx")?)?
+        let e = Engine.new(g, 16)?
+        let kept = Work.new()
+        for _ in 0..3u64 {
+            let (h, w) = (t.pick(40) + 1, t.pick(60) + 1)
+            let x = hemoglyph.testkit.noise(16 * h * w, seed)
+            let fresh = Work.new()
+            e.prepare(mut kept, h, w)?
+            e.set_planar(mut kept, x)
+            e.run(mut kept, true)
+            e.prepare(mut fresh, h, w)?
+            e.set_planar(mut fresh, x)
+            e.run(mut fresh, false)
+            assert e.output(kept) == e.output(fresh)
+        }
+    }
+}
+
+test "winners match the full result" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !std.sys.Fs.exists("models/tiny_rec/inference.onnx")? { return }
+        let g = hemoglyph.onnx.parse(std.sys.Fs.read("models/tiny_rec/inference.onnx")?)?
+        let (full, short) = (Engine.new(g, 3)?, Engine.classifier(g, 3)?)
+        assert short.classes() == full.output_channels()
+        for w in [16u64, 104, 320, 328] {
+            let (a, b) = (Work.new(), Work.new())
+            let x = hemoglyph.testkit.noise(3 * 48 * w, w)
+            full.prepare(mut a, 48, w)?
+            full.set_planar(mut a, x)
+            full.run(mut a, false)
+            short.prepare(mut b, 48, w)?
+            short.set_planar(mut b, x)
+            short.run(mut b, false)
+            let (y, gap, c) = (full.output(a), full.output_gap(), full.output_channels())
+            let got = short.winners(b, 0, false)
+            assert got == short.winners(b, 0, true)
+            assert got.len() == y.len() / gap
+            for i in 0..got.len() {
+                let (best, row) = (0u64, y[i * gap..i * gap + c])
+                for ch in 1..c { if row[ch] > row[best] { best = ch } }
+                assert got[i].channel == best
+                let wanted = if best == 0 || (i > 0 && got[i - 1].channel == best) { 0.0 } else { row[best] }
+                assert (got[i].share - wanted).abs() < 0.00001
+            }
+        }
+    }
+}
+
+// A value lives from the step that makes it to the last step that reads it. In that time no other
+// step may write to its buffer, except the last reader when it works in place.
+test "no step overwrites a value that is still needed" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = []
+        for name in cases() { files.push("testdata/ops/$name.onnx") }
+        for kind in ["det", "rec"] { if std.sys.Fs.exists("models/tiny_$kind/inference.onnx")? { files.push("models/tiny_$kind/inference.onnx") } }
+        let shared: u64 = 0
+        for path in files {
+            let g = hemoglyph.onnx.parse(std.sys.Fs.read(path)?)?
+            let channels = if path.starts_with("models/") { 3 } else { tensor("${path[0..path.len() - 5]}.in.t32")?.dims[1] }
+            let e = Engine.new(g, channels)?
+            for (h, w) in [(48u64, 320u64), (48, 1000), (96, 160)] {
+                let k = Work.new()
+                if (try e.prepare(mut k, h, w)).err() is .Some(_) { continue }
+                for i in 0..e.steps.len() {
+                    let slot = k.slots[e.steps[i].out]
+                    for v in 0..e.channels.len() {
+                        if v == e.steps[i].out || k.slots[v] != slot { continue }
+                        let made = v == 0
+                        for j in 0..i { if e.steps[j].out == v { made = true } }
+                        let needed = v == e.output
+                        for j in i + 1..e.steps.len() { if e.steps[j].ins.contains(v) { needed = true } }
+                        assert !(made && needed)
+                        // Read by this step: only allowed as the value it works on in place.
+                        for at in 0..e.steps[i].ins.len() {
+                            if e.steps[i].ins[at] != v { continue }
+                            shared += 1
+                            assert k.reuse[i] == .Some(at)
+                        }
+                    }
+                    assert k.buffers[slot].len() >= offset(slot) + need(e, k, e.steps[i].out)
+                }
+            }
+        }
+        assert shared > 10
+    }
+}

@@ -1,0 +1,179 @@
+namespace hemoglyph.vision
+
+/// The size of the area inside a polygon.
+pub fn area(p: [Corner]) -> f64 {
+    let sum: f64 = 0.0
+    let last = p[p.len() - 1]
+    for c in p {
+        sum += last.x.to_f64() * c.y.to_f64() - last.y.to_f64() * c.x.to_f64()
+        last = c
+    }
+    (sum * 0.5).abs()
+}
+
+/// The length of a polygon's outline.
+pub fn perimeter(p: [Corner]) -> f64 {
+    let sum: f64 = 0.0
+    for back in 0..p.len() {
+        let i = p.len() - 1 - back
+        let q = p[(i + p.len() - 1) % p.len()]
+        let (dx, dy) = (p[i].x - q.x, p[i].y - q.y)
+        sum += std.f32.sqrt(dx * dx + dy * dy).to_f64()
+    }
+    sum
+}
+
+priv fn code(p: Point, w: i64, h: i64) -> u64 {
+    (if p.x < 0 { 1u64 } else if p.x >= w { 2 } else { 0 }) + (if p.y < 0 { 4u64 } else if p.y >= h { 8 } else { 0 })
+}
+
+/// Cuts a line to an image, as OpenCV does. The last value tells whether any of it is inside.
+priv fn clip(a: Point, b: Point, w: i64, h: i64) -> (Point, Point, bool) {
+    let (p, q) = (a, b)
+    let (cp, cq) = (code(p, w, h), code(q, w, h))
+    if cp & cq == 0 && cp | cq != 0 {
+        if cp & 12 != 0 {
+            let to = if cp < 8 { 0 } else { h - 1 }
+            p.x += ((to - p.y).to_f64() * (q.x - p.x).to_f64() / (q.y - p.y).to_f64()).to_i64()
+            p.y = to
+            cp = code(p, w, h) & 3
+        }
+        if cq & 12 != 0 {
+            let to = if cq < 8 { 0 } else { h - 1 }
+            q.x += ((to - q.y).to_f64() * (q.x - p.x).to_f64() / (q.y - p.y).to_f64()).to_i64()
+            q.y = to
+            cq = code(q, w, h) & 3
+        }
+        if cp & cq == 0 && cp | cq != 0 {
+            if cp != 0 {
+                let to = if cp == 1 { 0 } else { w - 1 }
+                p.y += ((to - p.x).to_f64() * (q.y - p.y).to_f64() / (q.x - p.x).to_f64()).to_i64()
+                p.x = to
+                cp = 0
+            }
+            if cq != 0 {
+                let to = if cq == 1 { 0 } else { w - 1 }
+                q.y += ((to - q.x).to_f64() * (q.y - p.y).to_f64() / (q.x - p.x).to_f64()).to_i64()
+                q.x = to
+                cq = 0
+            }
+        }
+    }
+    (p, q, cp | cq == 0)
+}
+
+/// Marks the pixels of a line (Bresenham), always drawn from left to right.
+priv fn draw(mut mask: [u8], w: u64, h: u64, a: Point, b: Point) {
+    let (p, q, inside) = clip(a, b, w.to_i64(), h.to_i64())
+    if !inside { return }
+    if q.x < p.x { let t = p; p = q; q = t }
+    let (dx, dy) = (q.x - p.x, (q.y - p.y).abs())
+    let down: i64 = if q.y < p.y { -1 } else { 1 }
+    let steep = dy > dx
+    let (long, short) = if steep { (dy, dx) } else { (dx, dy) }
+    let error = long - 2 * short
+    for _ in 0..long + 1 {
+        mask[p.y.to_u64() * w + p.x.to_u64()] = 1
+        let turn = error < 0
+        error += if turn { 2 * long - 2 * short } else { -2 * short }
+        if steep { p.y += down; if turn { p.x += 1 } } else { p.x += 1; if turn { p.y += down } }
+    }
+}
+
+@derive(Copy)
+priv struct Edge { y0: i64, y1: i64, x: i64, dx: i64 }
+
+/// Marks the pixels of a polygon in an empty mask, as `cv2.fillPoly` does: its outline, and
+/// everything between pairs of edges.
+pub fn fill(p: [Point], w: u64, h: u64) -> Vec<u8> {
+    let mask: Vec<u8> = Vec.filled(w * h, 0)
+    let one: i64 = 65536
+    let edges: Vec<Edge> = []
+    let a = p[p.len() - 1]
+    for b in p {
+        draw(mut mask, w, h, a, b)
+        let (c, d) = (Point { x: a.x * one + one / 2, y: a.y }, Point { x: b.x * one + one / 2, y: b.y })
+        if code(a, w.to_i64(), h.to_i64()) != 0 || code(b, w.to_i64(), h.to_i64()) != 0 {
+            c = Point { x: a.x * one, y: a.y }
+            d = Point { x: b.x * one, y: b.y }
+            let (s, t, _) = clip(a, b, w.to_i64(), h.to_i64())
+            if s.y != t.y { c = Point { x: s.x * one, y: s.y }; d = Point { x: t.x * one, y: t.y } }
+        }
+        if a.y != b.y {
+            let dx = (d.x - c.x) / (d.y - c.y)
+            if a.y < b.y { edges.push(Edge { y0: a.y, y1: b.y, x: c.x + (a.y - c.y) * dx, dx }) }
+            else { edges.push(Edge { y0: b.y, y1: a.y, x: d.x + (b.y - d.y) * dx, dx }) }
+        }
+        a = b
+    }
+    for y in 0..h {
+        let row = y.to_i64()
+        let xs: Vec<i64> = []
+        for e in edges { if e.y0 <= row && row < e.y1 { xs.push(e.x + (row - e.y0) * e.dx) } }
+        xs.sort()
+        for i in 0..xs.len() / 2 {
+            let from = std.num.max(xs[i * 2] >> 16, 0)
+            let to = std.num.min(xs[i * 2 + 1] >> 16, w.to_i64() - 1)
+            for x in from..to + 1 { mask[y * w + x.to_u64()] = 1 }
+        }
+    }
+    mask
+}
+
+priv fn nearest(v: f64) -> i64 { if v < 0.0 { (v - 0.5).to_i64() } else { (v + 0.5).to_i64() } }
+
+priv fn moved(p: Point, x: f64, y: f64, by: f64) -> Point { Point { x: nearest(p.x.to_f64() + x * by), y: nearest(p.y.to_f64() + y * by) } }
+
+/// Points around a polygon grown by `delta`, with rounded corners. The convex hull of the result is
+/// the hull of what the Clipper library's `JT_ROUND` offset gives.
+pub fn grow(points: [Point], delta: f64) -> Vec<Point> {
+    let p: Vec<Point> = []
+    for q in points { if p.len() == 0 || p[p.len() - 1] != q { p.push(q) } }
+    while p.len() > 1 && p[0] == p[p.len() - 1] { let _ = try p.pop() }
+    let n = p.len()
+    if n < 3 { return [] }
+    let twice: f64 = 0.0
+    for i in 0..n {
+        let j = (i + n - 1) % n
+        twice += (p[j].x + p[i].x).to_f64() * (p[j].y - p[i].y).to_f64()
+    }
+    if -twice * 0.5 < 0.0 { p.reverse() }
+    if delta.abs() < 1e-20 { return p }
+    let pi = 3.141592653589793
+    let steps = std.num.min(pi / std.f64.acos(1.0 - std.num.min(0.25, delta.abs() * 0.25) / delta.abs()), delta.abs() * pi)
+    let (sin, cos) = (std.f64.sin(2.0 * pi / steps), std.f64.cos(2.0 * pi / steps))
+    let per_radian = steps / (2.0 * pi)
+    let (nx, ny) = (Vec.new<f64>(), Vec.new<f64>())
+    for i in 0..n {
+        let q = p[(i + 1) % n]
+        let (dx, dy) = ((q.x - p[i].x).to_f64(), (q.y - p[i].y).to_f64())
+        let f = 1.0 / std.f64.sqrt(dx * dx + dy * dy)
+        nx.push(dy * f)
+        ny.push(-(dx * f))
+    }
+    let out: Vec<Point> = []
+    let k = n - 1
+    for j in 0..n {
+        let turn = nx[k] * ny[j] - nx[j] * ny[k]
+        let along = nx[k] * nx[j] + ny[j] * ny[k]
+        if (turn * delta).abs() < 1.0 && along > 0.0 { out.push(moved(p[j], nx[k], ny[k], delta)); continue }
+        turn = std.num.clamp(turn, -1.0, 1.0)
+        if turn * delta < 0.0 {
+            out.push(moved(p[j], nx[k], ny[k], delta))
+            out.push(p[j])
+            out.push(moved(p[j], nx[j], ny[j], delta))
+        } else {
+            let count = std.num.max(nearest(per_radian * std.f64.atan2(turn, along).abs()), 1)
+            let (x, y) = (nx[k], ny[k])
+            for _ in 0..count {
+                out.push(moved(p[j], x, y, delta))
+                let was = x
+                x = x * cos - sin * y
+                y = was * sin + y * cos
+            }
+            out.push(moved(p[j], nx[j], ny[j], delta))
+        }
+        k = j
+    }
+    out
+}

@@ -1,0 +1,152 @@
+namespace hemoglyph.nn.fast
+
+/// Weights of a dense 1x1 convolution, stored as panels of 16 output channels
+/// (`[panel][input][16]`), with one panel of 8 at the end if needed.
+pub struct Pointwise {
+    pub inputs: u64
+    pub outputs: u64
+    priv weights: Vec<f32>
+    priv bias: Vec<f32>
+}
+
+/// Rearranges `[O, C, 1, 1]` weights. `bias` is empty or holds `outputs` values.
+pub fn Pointwise.new(w: [f32], bias: [f32], outputs: u64, inputs: u64) -> Pointwise fails { hemoglyph.nn.ShapeError } {
+    if w.len() != outputs * inputs || (bias.len() != 0 && bias.len() != outputs) {
+        fail hemoglyph.nn.ShapeError { what: "1x1 convolution weights have the wrong size" }
+    }
+    let s = padded(outputs)
+    let packed: Vec<f32> = Vec.filled(s * inputs, 0.0)
+    for o in 0..outputs {
+        let panel = o / 16
+        let wide: u64 = if s - panel * 16 >= 16 { 16 } else { 8 }
+        for i in 0..inputs { packed[panel * 16 * inputs + i * wide + o % 16] = w[o * inputs + i] }
+    }
+    let b: Vec<f32> = Vec.filled(s, 0.0)
+    for o in 0..bias.len() { b[o] = bias[o] }
+    Pointwise { inputs, outputs, weights: packed, bias: b }
+}
+
+/// Convolves `y.len() / padded(outputs)` pixels.
+pub fn Pointwise.run(p: Pointwise, x: [f32], mut y: [f32]) {
+    let (c, xs, ys) = (p.inputs, padded(p.inputs), padded(p.outputs))
+    let pixels = y.len() / ys
+    let w: [f32] = p.weights
+    let b: [f32] = p.bias
+    let at: u64 = 0
+    // With a big matrix, finish each panel for all pixels before moving on, so it is read from
+    // memory once.
+    if ys * c > 65536 && pixels >= 6 {
+        let (o, whole) = (0u64, pixels / 6 * 6)
+        while o < ys {
+            let wide = std.num.min(ys - o, 16)
+            let (wt, bt, t) = (w[o * c..(o + wide) * c], b[o..o + wide], 0u64)
+            while t < whole {
+                let xt = x[t * xs..(t + 6) * xs]
+                if wide == 16 { tile_6x16(xt, xs, c, wt, bt, mut y[t * ys + o..(t + 5) * ys + o + 16], ys) }
+                else { tile_6x8(xt, xs, c, wt, bt, mut y[t * ys + o..(t + 5) * ys + o + 8], ys) }
+                t += 6
+            }
+            o += wide
+        }
+        at = whole
+    }
+    while at + 6 <= pixels {
+        let xt = x[at * xs..(at + 6) * xs]
+        let o: u64 = 0
+        while o + 16 <= ys {
+            tile_6x16(xt, xs, c, w[o * c..(o + 16) * c], b[o..o + 16], mut y[at * ys + o..(at + 5) * ys + o + 16], ys)
+            o += 16
+        }
+        if o < ys { tile_6x8(xt, xs, c, w[o * c..(o + 8) * c], b[o..o + 8], mut y[at * ys + o..(at + 5) * ys + o + 8], ys) }
+        at += 6
+    }
+    while at < pixels {
+        let xt = x[at * xs..(at + 1) * xs]
+        let o: u64 = 0
+        while o < ys {
+            let wide: u64 = if o + 16 <= ys { 16 } else { 8 }
+            tile_1(xt, c, w[o * c..(o + wide) * c], wide, b[o..o + wide], mut y[at * ys + o..at * ys + o + wide])
+            o += wide
+        }
+        at += 1
+    }
+}
+
+@overflow(wrap)
+priv fn tile_6x16(x: [f32], xs: u64, c: u64, w: [f32], b: [f32], mut y: [f32], ys: u64) {
+    let (x0, x1, x2) = (x[0..c], x[xs..xs + c], x[2 * xs..2 * xs + c])
+    let (x3, x4, x5) = (x[3 * xs..3 * xs + c], x[4 * xs..4 * xs + c], x[5 * xs..5 * xs + c])
+    let b0 = std.simd.f32x8.load_slice(b, 0)
+    let b1 = std.simd.f32x8.load_slice(b, 8)
+    let (a00, a01, a10, a11, a20, a21) = (b0, b1, b0, b1, b0, b1)
+    let (a30, a31, a40, a41, a50, a51) = (b0, b1, b0, b1, b0, b1)
+    for i in 0..c {
+        let w0 = std.simd.f32x8.load_slice(w, i * 16)
+        let w1 = std.simd.f32x8.load_slice(w, i * 16 + 8)
+        let v0 = std.simd.f32x8.splat(x0[i])
+        a00 = v0.fma(w0, a00)
+        a01 = v0.fma(w1, a01)
+        let v1 = std.simd.f32x8.splat(x1[i])
+        a10 = v1.fma(w0, a10)
+        a11 = v1.fma(w1, a11)
+        let v2 = std.simd.f32x8.splat(x2[i])
+        a20 = v2.fma(w0, a20)
+        a21 = v2.fma(w1, a21)
+        let v3 = std.simd.f32x8.splat(x3[i])
+        a30 = v3.fma(w0, a30)
+        a31 = v3.fma(w1, a31)
+        let v4 = std.simd.f32x8.splat(x4[i])
+        a40 = v4.fma(w0, a40)
+        a41 = v4.fma(w1, a41)
+        let v5 = std.simd.f32x8.splat(x5[i])
+        a50 = v5.fma(w0, a50)
+        a51 = v5.fma(w1, a51)
+    }
+    std.simd.f32x8.store_slice(a00, mut y, 0)
+    std.simd.f32x8.store_slice(a01, mut y, 8)
+    std.simd.f32x8.store_slice(a10, mut y, ys)
+    std.simd.f32x8.store_slice(a11, mut y, ys + 8)
+    std.simd.f32x8.store_slice(a20, mut y, 2 * ys)
+    std.simd.f32x8.store_slice(a21, mut y, 2 * ys + 8)
+    std.simd.f32x8.store_slice(a30, mut y, 3 * ys)
+    std.simd.f32x8.store_slice(a31, mut y, 3 * ys + 8)
+    std.simd.f32x8.store_slice(a40, mut y, 4 * ys)
+    std.simd.f32x8.store_slice(a41, mut y, 4 * ys + 8)
+    std.simd.f32x8.store_slice(a50, mut y, 5 * ys)
+    std.simd.f32x8.store_slice(a51, mut y, 5 * ys + 8)
+}
+
+@overflow(wrap)
+priv fn tile_6x8(x: [f32], xs: u64, c: u64, w: [f32], b: [f32], mut y: [f32], ys: u64) {
+    let (x0, x1, x2) = (x[0..c], x[xs..xs + c], x[2 * xs..2 * xs + c])
+    let (x3, x4, x5) = (x[3 * xs..3 * xs + c], x[4 * xs..4 * xs + c], x[5 * xs..5 * xs + c])
+    let b0 = std.simd.f32x8.load_slice(b, 0)
+    let (a0, a1, a2, a3, a4, a5) = (b0, b0, b0, b0, b0, b0)
+    for i in 0..c {
+        let w0 = std.simd.f32x8.load_slice(w, i * 8)
+        a0 = std.simd.f32x8.splat(x0[i]).fma(w0, a0)
+        a1 = std.simd.f32x8.splat(x1[i]).fma(w0, a1)
+        a2 = std.simd.f32x8.splat(x2[i]).fma(w0, a2)
+        a3 = std.simd.f32x8.splat(x3[i]).fma(w0, a3)
+        a4 = std.simd.f32x8.splat(x4[i]).fma(w0, a4)
+        a5 = std.simd.f32x8.splat(x5[i]).fma(w0, a5)
+    }
+    std.simd.f32x8.store_slice(a0, mut y, 0)
+    std.simd.f32x8.store_slice(a1, mut y, ys)
+    std.simd.f32x8.store_slice(a2, mut y, 2 * ys)
+    std.simd.f32x8.store_slice(a3, mut y, 3 * ys)
+    std.simd.f32x8.store_slice(a4, mut y, 4 * ys)
+    std.simd.f32x8.store_slice(a5, mut y, 5 * ys)
+}
+
+/// One pixel, 8 or 16 output channels.
+@overflow(wrap)
+priv fn tile_1(x: [f32], c: u64, w: [f32], wide: u64, b: [f32], mut y: [f32]) {
+    let v: u64 = 0
+    while v < wide {
+        let acc = std.simd.f32x8.load_slice(b, v)
+        for i in 0..c { acc = std.simd.f32x8.splat(x[i]).fma(std.simd.f32x8.load_slice(w, i * wide + v), acc) }
+        std.simd.f32x8.store_slice(acc, mut y, v)
+        v += 8
+    }
+}

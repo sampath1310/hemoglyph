@@ -1,0 +1,104 @@
+namespace hemoglyph.nn.fast
+
+/// Adds `x` to `y`.
+@overflow(wrap)
+pub fn add(x: [f32], mut y: [f32]) {
+    let xt = x[0..y.len()]
+    let i: u64 = 0
+    while i < y.len() { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, i) + std.simd.f32x8.load_slice(xt, i), mut y, i); i += 8 }
+}
+
+/// Multiplies `y` by `x`.
+@overflow(wrap)
+pub fn multiply(x: [f32], mut y: [f32]) {
+    let xt = x[0..y.len()]
+    let i: u64 = 0
+    while i < y.len() { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, i) * std.simd.f32x8.load_slice(xt, i), mut y, i); i += 8 }
+}
+
+/// Multiplies each pixel of `y` by `scale` and adds `shift`, both one value per channel.
+@overflow(wrap)
+pub fn per_channel(scale: [f32], shift: [f32], mut y: [f32]) {
+    let s = scale.len()
+    let at: u64 = 0
+    while at < y.len() {
+        let i: u64 = 0
+        while i < s {
+            let v = std.simd.f32x8.load_slice(y, at + i).fma(std.simd.f32x8.load_slice(scale, i), std.simd.f32x8.load_slice(shift, i))
+            std.simd.f32x8.store_slice(v, mut y, at + i)
+            i += 8
+        }
+        at += s
+    }
+}
+
+/// The sum of a row of pixels. `y` holds one pixel.
+@overflow(wrap)
+pub fn row_sum(x: [f32], mut y: [f32]) {
+    let s = y.len()
+    for i in 0..s { y[i] = 0.0 }
+    let at: u64 = 0
+    while at < x.len() {
+        let i: u64 = 0
+        while i < s { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, i) + std.simd.f32x8.load_slice(x, at + i), mut y, i); i += 8 }
+        at += s
+    }
+}
+
+/// Max or average pooling into whole output rows of `ow` pixels starting at `row`.
+@overflow(wrap)
+pub fn pool(x: [f32], s: u64, h: u64, w: u64, kh: u64, kw: u64, spec: hemoglyph.nn.ConvSpec, average: bool, row: u64, ow: u64, mut y: [f32]) {
+    for r in 0..y.len() / (ow * s) {
+        let top = (row + r) * spec.stride_h
+        let y0 = std.num.max(top, spec.pad_top) - spec.pad_top
+        let y1 = std.num.min(top + kh, h + spec.pad_top) - spec.pad_top
+        for q in 0..ow {
+            let start = q * spec.stride_w
+            let x0 = std.num.max(start, spec.pad_left) - spec.pad_left
+            let x1 = std.num.min(start + kw, w + spec.pad_left) - spec.pad_left
+            let k = std.simd.f32x8.splat(1.0 / ((y1 - y0) * (x1 - x0)).to_f32())
+            let i: u64 = 0
+            while i < s {
+                let a = if average { std.simd.f32x8.splat(0.0) } else { std.simd.f32x8.load_slice(x, (y0 * w + x0) * s + i) }
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let v = std.simd.f32x8.load_slice(x, (sy * w + sx) * s + i)
+                        a = if average { a + v } else { a.max(v) }
+                    }
+                }
+                std.simd.f32x8.store_slice(if average { a * k } else { a }, mut y, (r * ow + q) * s + i)
+                i += 8
+            }
+        }
+    }
+}
+
+/// Repeats each pixel `sh` times down and `sw` times across, into output rows starting at `row`.
+@overflow(wrap)
+pub fn enlarge(x: [f32], s: u64, w: u64, sh: u64, sw: u64, row: u64, mut y: [f32]) {
+    let line = w * sw * s
+    for r in 0..y.len() / line {
+        let xr = x[(row + r) / sh * w * s..((row + r) / sh + 1) * w * s]
+        let to = r * line
+        for q in 0..w {
+            for _ in 0..sw {
+                let i: u64 = 0
+                while i < s { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(xr, q * s + i), mut y, to + i); i += 8 }
+                to += s
+            }
+        }
+    }
+}
+
+/// Copies `c` channels of every pixel of `x` into `y`, starting at channel `at`.
+@overflow(wrap)
+pub fn place(x: [f32], c: u64, at: u64, ys: u64, mut y: [f32]) {
+    let xs = padded(c)
+    let whole = at % 8 == 0 && at + xs <= ys
+    for p in 0..y.len() / ys {
+        if whole {
+            let i: u64 = 0
+            while i < xs { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, p * xs + i), mut y, p * ys + at + i); i += 8 }
+        } else { for i in 0..c { y[p * ys + at + i] = x[p * xs + i] } }
+    }
+}

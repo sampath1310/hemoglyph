@@ -1,0 +1,12 @@
+stage:   7.4
+title:   Blood models alone, 1 threads
+date:    2026-12-30 21:26:10
+commit:  1692a5a
+command: env BLOOD_THREADS=1 ./ocr-modelbench.exe
+exit:    0
+seconds: 4.70
+---
+model det 1 736 1280 threads=1 best=92.1736 median=102.3266
+model det 1 416 800 threads=1 best=30.1522 median=33.6509
+model rec 1 48 320 threads=1 best=3.6074 median=4.1263
+model rec 1 48 640 threads=1 best=6.9998 median=8.3864

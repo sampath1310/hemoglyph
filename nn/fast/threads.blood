@@ -1,0 +1,84 @@
+namespace hemoglyph.nn.fast
+
+/// How many rows to give a thread at a time: all of them if `threads` is off or there's little work.
+/// `cost` is a rough count of operations per value.
+///
+/// Each thread gets about four turns, so fast cores take more of the rows.
+pub fn rows_per_turn(len: u64, row: u64, cost: u64, threads: bool) -> u64 needs { std.tasks.Tasks } {
+    let rows = len / row
+    if !threads || len * cost < 60000 { return std.num.max(rows, 1) }
+    let width = std.tasks.Tasks.width()
+    if width == 1 { return std.num.max(rows, 1) }
+    std.num.max((rows + width * 4 - 1) / (width * 4), 1)
+}
+
+/// A 1x1 convolution and its activation over whole rows of `w` pixels.
+pub fn Pointwise.run_rows(p: Pointwise, x: [f32], w: u64, act: Act, threads: bool, mut y: [f32]) needs { std.tasks.Tasks } {
+    let (xs, ys) = (padded(p.inputs), padded(p.outputs))
+    let turn = rows_per_turn(y.len(), w * ys, p.inputs, threads)
+    std.tasks.par_for_chunks_mut(mut y, turn * w * ys) { i, part =>
+        let first = i * turn
+        // 48 pixels at a time, so the activation finds its values in the fastest cache.
+        let (pixels, at) = (part.len() / ys, 0u64)
+        while at < pixels {
+            let n = std.num.min(48, pixels - at)
+            let from = (first * w + at) * xs
+            finish(p, x[from..from + n * xs], act, mut part[at * ys..(at + n) * ys])
+            at += n
+        }
+    }
+}
+
+/// A depthwise convolution and its activation. The output has rows of `ow` pixels.
+pub fn Depthwise.run_rows(d: Depthwise, x: [f32], h: u64, w: u64, ow: u64, act: Act, threads: bool, mut y: [f32]) needs { std.tasks.Tasks } {
+    let line = ow * padded(d.channels)
+    let turn = rows_per_turn(y.len(), line, d.kh * d.kw, threads)
+    std.tasks.par_for_chunks_mut(mut y, turn * line) { i, part =>
+        let first = i * turn
+        for r in 0..part.len() / line { one_row(d, x, h, w, first + r, ow, act, mut part[r * line..(r + 1) * line]) }
+    }
+}
+
+priv fn one_row(d: Depthwise, x: [f32], h: u64, w: u64, row: u64, ow: u64, act: Act, mut y: [f32]) {
+    d.run(x, h, w, row, ow, mut y)
+    act.apply(mut y)
+}
+
+
+/// Like `Pointwise.run_rows`, but adds the result to `more` before the activation. If `more` is
+/// empty, `y` already holds those values.
+pub fn Pointwise.add_rows(p: Pointwise, x: [f32], w: u64, more: [f32], act: Act, threads: bool, mut y: [f32]) needs { std.tasks.Tasks } {
+    let (xs, ys) = (padded(p.inputs), padded(p.outputs))
+    let turn = rows_per_turn(y.len(), w * ys, p.inputs, threads)
+    std.tasks.par_for_chunks_mut(mut y, turn * w * ys) { i, part =>
+        let first = i * turn * w
+        let (pixels, at) = (part.len() / ys, 0u64)
+        let own: Vec<f32> = Vec.filled(std.num.min(48, pixels) * ys, 0.0)
+        while at < pixels {
+            let n = std.num.min(48, pixels - at)
+            let from = first + at
+            p.run(x[from * xs..(from + n) * xs], mut own[0..n * ys])
+            if more.len() > 0 { copy(more[from * ys..(from + n) * ys], mut part[at * ys..(at + n) * ys]) }
+            add(own[0..n * ys], mut part[at * ys..(at + n) * ys])
+            act.apply(mut part[at * ys..(at + n) * ys])
+            at += n
+        }
+    }
+}
+
+/// Like `Depthwise.run_rows`, but adds the result to `more` before the activation. If `more` is
+/// empty, `y` already holds those values.
+pub fn Depthwise.add_rows(d: Depthwise, x: [f32], h: u64, w: u64, ow: u64, more: [f32], act: Act, threads: bool, mut y: [f32]) needs { std.tasks.Tasks } {
+    let line = ow * padded(d.channels)
+    let turn = rows_per_turn(y.len(), line, d.kh * d.kw, threads)
+    std.tasks.par_for_chunks_mut(mut y, turn * line) { i, part =>
+        let own: Vec<f32> = Vec.filled(line, 0.0)
+        for r in 0..part.len() / line {
+            let row = i * turn + r
+            d.run(x, h, w, row, ow, mut own)
+            if more.len() > 0 { copy(more[row * line..(row + 1) * line], mut part[r * line..(r + 1) * line]) }
+            add(own, mut part[r * line..(r + 1) * line])
+            act.apply(mut part[r * line..(r + 1) * line])
+        }
+    }
+}

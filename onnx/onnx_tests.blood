@@ -1,0 +1,60 @@
+namespace hemoglyph.onnx
+
+/// A one-node graph written with the protobuf package.
+priv fn tiny_model(kind: i64) -> Vec<u8> {
+    let dims = proto.Writer.new()
+    dims.present_int64(1, 2)
+    dims.present_int64(2, kind)
+    dims.string(8, "w")
+    dims.packed_float(4, [1.5, -2.0])
+    let at = proto.Writer.new()
+    at.string(1, "axis")
+    at.present_int64(3, 1)
+    let nd = proto.Writer.new()
+    nd.string(1, "x")
+    nd.string(1, "w")
+    nd.string(2, "y")
+    nd.string(4, "Add")
+    nd.message(5, at.view_of())
+    let vi = proto.Writer.new()
+    vi.string(1, "x")
+    let vo = proto.Writer.new()
+    vo.string(1, "y")
+    let g = proto.Writer.new()
+    g.message(1, nd.view_of())
+    g.message(5, dims.view_of())
+    g.message(11, vi.view_of())
+    g.message(12, vo.view_of())
+    let op = proto.Writer.new()
+    op.present_int64(2, 14)
+    let m = proto.Writer.new()
+    m.message(8, op.view_of())
+    m.message(7, g.view_of())
+    proto.Writer.finish(move m)
+}
+
+test "a small model is read in full" {
+    let g = parse(tiny_model(1))?
+    assert g.opset == 14 && g.nodes.len() == 1 && g.weights.len() == 1
+    assert g.inputs == ["x"] && g.outputs == ["y"]
+    assert g.nodes[0].op == "Add" && g.nodes[0].inputs == ["x", "w"]
+    assert g.nodes[0].int("axis", 9) == 1 && g.nodes[0].int("other", 9) == 9
+    assert g.weights[0].tensor.dims == [2] && g.weights[0].tensor.data == [1.5, -2.0]
+}
+
+test "other weight types are refused by name" {
+    match try parse(tiny_model(7)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.text().contains("'w'") && e.text().contains("data type 7"),
+    }
+}
+
+test "every shortened or altered file gives an error or a graph, never a trap" (seed: u64, mut t: std.Tape) {
+    let good = tiny_model(1)
+    let cut = good.view_of()[0..t.pick(good.len())]
+    let _ = try parse(cut)
+    let bad = good.clone()
+    bad[t.pick(bad.len())] = t.pick(256).to_u8()
+    let _ = try parse(bad)
+    assert seed < 1000000
+}

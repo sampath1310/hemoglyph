@@ -1,0 +1,16 @@
+stage:   7.3
+title:   300 new images compared with PaddleOCR, seed 1
+date:    2026-12-30 21:14:03
+commit:  c9be773
+command: tools/baseline/.venv/Scripts/python.exe tools/baseline/compare_new.py 1 300
+exit:    0
+seconds: 74.35
+---
+0167: corners off by up to 1
+seed 1: 300 images, 4060 lines
+same text: 4060 of 4060 lines
+images with different boxes: 1
+images identical in every way: 299 of 300
+largest score difference: 0.001358
+time, loading included for the Blood tool only: 17.8 s and 49.6 s
+images are in ~\AppData\Local\Temp\ocr-new-hot2zmr4
